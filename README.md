@@ -48,29 +48,17 @@ are missing. On Windows, install Git for Windows or another Bash provider first.
 ## Usage
 
 ```bash
-./repohealth [options] [directory]
+./repohealth [options] [directory ...]
 ```
 
-If `directory` is omitted, the current directory is scanned.
+If you omit directories, repohealth scans the current directory. Run `./repohealth --help` for all options.
+The default worker count follows the number of available CPUs, with a minimum of eight.
 
 Update an installed copy to the latest GitHub release:
 
 ```bash
 repohealth update
 ```
-
-| Flag | Description |
-|------|-------------|
-| `-f`, `--filter TYPE` | show repos matching `dirty`, `uncommitted`, `unpushed`, `unpulled`, or `all` |
-| `-n`, `--depth N` | limit traversal depth |
-| `-c`, `--check` | exit non-zero when any repo needs attention |
-| `-e`, `--exclude PATTERN` | skip repos whose path matches the ERE (repeatable) |
-| `-R`, `--repo PATTERN` | only show repos whose name, relative path, or full path contains the text |
-| `-r`, `--remote NAME` | override remote used for Jujutsu push checks |
-| `-j`, `--jobs N` | limit parallel workers (default: auto, floor 8) |
-| `-o`, `--output FORMAT` | `table` · `minimal` · `detail` · `fancy-detail` · `json` |
-| `-p`, `--paths STYLE` | `name` (default) · `relative` · `full` |
-| `-N`, `--no-color` | disable ANSI color output |
 
 ## Output
 
@@ -86,8 +74,8 @@ myapp              git  ↑ 3 outgoing  |  * 2 modified, 1 new
 notes              git  - up to date  |  - clean
 ```
 
-The width comes from `COLUMNS`, then from the terminal when output goes to one, and 80 otherwise.
-When the table is wider, repo names move to their own line instead of cutting statuses short.
+The table uses `COLUMNS` or, when writing to a terminal, the terminal width. It uses 80 columns when neither is available or the width is below 40.
+When the table exceeds that width, repo names move to their own line. An explicit `--paths` choice keeps the columns on one line.
 JSON and detail output keep the full status text, such as `↑ 2 outgoing (feat/zsh-prompt: 2)`.
 
 ### Push Statuses

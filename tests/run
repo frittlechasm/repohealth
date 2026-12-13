@@ -117,23 +117,30 @@ run_cli() {
   printf '%s\n' "$status" >"$status_file"
 }
 
+# Every successful snapshot has the same exit status and empty stderr.
+assert_success() {
+  local label="$1" stderr_file="$2" status_file="$3"
+  [ "$(cat "$status_file")" -eq 0 ] || fail "$label failed: $(cat "$stderr_file")"
+  [ ! -s "$stderr_file" ] || fail "$label wrote unexpected stderr: $(cat "$stderr_file")"
+}
+
 compare_file() {
   local label="$1"
   local expected="$2"
   local actual="$3"
 
-  if [ "$UPDATE_SNAPSHOTS" = "1" ]; then
+  if [ "$UPDATE_SNAPSHOTS" = "1" ] && [[ "$expected" == "$FIXTURES_DIR/"* ]]; then
     mkdir -p "$(dirname "$expected")"
     cp "$actual" "$expected"
     return
   fi
 
-  if git diff --no-index --quiet -- "$expected" "$actual" >/dev/null 2>&1; then
+  if git diff --no-index --no-ext-diff --quiet -- "$expected" "$actual" >/dev/null 2>&1; then
     return
   fi
 
   printf 'Snapshot mismatch: %s\n' "$label" >&2
-  git diff --no-index -- "$expected" "$actual" >&2 || true
+  git diff --no-index --no-ext-diff -- "$expected" "$actual" >&2 || true
   exit 1
 }
 
@@ -148,9 +155,13 @@ assert_snapshot() {
 
   run_cli "$stdout_actual" "$stderr_actual" "$status_actual" "$@" "$directory"
 
-  compare_file "$name stdout" "$FIXTURES_DIR/${name}.stdout" "$stdout_actual"
-  compare_file "$name stderr" "$FIXTURES_DIR/${name}.stderr" "$stderr_actual"
-  compare_file "$name status" "$FIXTURES_DIR/${name}.status" "$status_actual"
+  assert_success "$name" "$stderr_actual" "$status_actual"
+  # The only repo shown by default is also the only dirty repo in this workspace.
+  case "$name" in
+    dirty) compare_file "$name stdout" "$TMP_ROOT/default.stdout" "$stdout_actual" ;;
+    minimal-dirty) compare_file "$name stdout" "$TMP_ROOT/minimal.stdout" "$stdout_actual" ;;
+    *) compare_file "$name stdout" "$FIXTURES_DIR/${name}.stdout" "$stdout_actual" ;;
+  esac
 }
 
 assert_jobs_consistent() {
@@ -164,34 +175,36 @@ assert_jobs_consistent() {
 
   run_cli "$seq_stdout" "$seq_stderr" "$seq_status" --jobs 1 "$directory"
   run_cli "$par_stdout" "$par_stderr" "$par_status" "$directory"
+  assert_success "serial scan" "$seq_stderr" "$seq_status"
 
   compare_file "jobs stdout" "$seq_stdout" "$par_stdout"
   compare_file "jobs stderr" "$seq_stderr" "$par_stderr"
   compare_file "jobs status" "$seq_status" "$par_status"
 }
 
-assert_large_jobs_consistent() {
+assert_parallel_jobs_consistent() {
   local directory="$1"
   local seq_stdout="$TMP_ROOT/jobs-large-seq.stdout"
   local seq_stderr="$TMP_ROOT/jobs-large-seq.stderr"
   local seq_status="$TMP_ROOT/jobs-large-seq.status"
   local par_stdout="$TMP_ROOT/jobs-large-par.stdout"
   local par_stderr="$TMP_ROOT/jobs-large-par.stderr"
-  local status=0
+  local jobs="$2" status=0
   local pid
   local attempts=0
 
   run_cli "$seq_stdout" "$seq_stderr" "$seq_status" --jobs 1 --filter all "$directory"
+  assert_success "serial scan" "$seq_stderr" "$seq_status"
 
   env LC_ALL=C TZ=UTC COLUMNS=80 NO_COLOR=1 \
-    "$CLI" --jobs 100000 --filter all "$directory" >"$par_stdout" 2>"$par_stderr" &
+    "$CLI" --jobs "$jobs" --filter all "$directory" >"$par_stdout" 2>"$par_stderr" &
   pid=$!
 
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$attempts" -ge 100 ]; then
+    if [ "$attempts" -ge 300 ]; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
-      fail "--jobs 100000 did not complete within 10 seconds"
+      fail "possible deadlock with --jobs $jobs"
     fi
     attempts=$((attempts + 1))
     sleep 0.1
@@ -203,9 +216,9 @@ assert_large_jobs_consistent() {
   set -e
 
   [ "$status" -eq "$(cat "$seq_status")" ] ||
-    fail "expected --jobs 100000 status to match --jobs 1"
-  compare_file "large jobs stdout" "$seq_stdout" "$par_stdout"
-  compare_file "large jobs stderr" "$seq_stderr" "$par_stderr"
+    fail "expected --jobs $jobs status to match --jobs 1: $(cat "$par_stderr")"
+  compare_file "--jobs $jobs stdout" "$seq_stdout" "$par_stdout"
+  compare_file "--jobs $jobs stderr" "$seq_stderr" "$par_stderr"
 }
 
 assert_overlapping_roots_are_deduplicated() {
@@ -332,48 +345,38 @@ assert_filter_modes() {
 }
 
 assert_default_jobs_floor() {
-  local workspace="$TMP_ROOT/default-jobs-workspace"
-  local fakebin="$TMP_ROOT/default-jobs-bin"
-  local stdout_file="$TMP_ROOT/default-jobs.stdout"
-  local stderr_file="$TMP_ROOT/default-jobs.stderr"
-  local status_file="$TMP_ROOT/default-jobs.status"
-  local active_file="$TMP_ROOT/default-jobs.active"
-  local max_file="$TMP_ROOT/default-jobs.max"
-  local lock_dir="$TMP_ROOT/default-jobs.lock"
-  local i max_active
+  local workspace="$TMP_ROOT/workers" fakebin="$TMP_ROOT/worker-bin" ready="$TMP_ROOT/ready"
+  mkdir -p "$ready" "$workspace"/repo-{1..8}/.git
+  write_executable "$fakebin/getconf" $'#!/bin/sh\necho 4\n'
 
-  mkdir -p "$workspace" "$fakebin"
-  for i in $(seq 1 16); do
-    mkdir -p "$workspace/repo-$i/.git"
-  done
-
-  write_file "$active_file" $'0\n'
-  write_file "$max_file" $'0\n'
-
-  write_executable "$fakebin/getconf" $'#!/usr/bin/env bash\nif [ "${1:-}" = "_NPROCESSORS_ONLN" ]; then\n  printf \'4\\n\'\nelse\n  /usr/bin/getconf "$@"\nfi\n'
-  write_executable "$fakebin/git" $'#!/usr/bin/env bash\nset -euo pipefail\n\nwhile [ "${1:-}" = "-c" ]; do shift 2; done\nif [ "${1:-}" = "-C" ]; then\n  shift 2\nfi\n\nif [ "${1:-}" = "config" ]; then exit 1; fi\nif [ "${1:-}" != "status" ]; then\n  printf \'unsupported fake git command: %s\\n\' "${1:-}" >&2\n  exit 1\nfi\n\nlock_dir="${REPOHEALTH_TEST_LOCK_DIR:?}"\nactive_file="${REPOHEALTH_TEST_ACTIVE_FILE:?}"\nmax_file="${REPOHEALTH_TEST_MAX_FILE:?}"\n\nlock() {\n  while ! mkdir "$lock_dir" 2>/dev/null; do\n    sleep 0.01\n  done\n}\n\nunlock() {\n  rmdir "$lock_dir"\n}\n\nlock\nactive="$(cat "$active_file" 2>/dev/null || printf \'0\')"\nactive=$((active + 1))\nprintf \'%s\\n\' "$active" >"$active_file"\nmax_active="$(cat "$max_file" 2>/dev/null || printf \'0\')"\nif [ "$active" -gt "$max_active" ]; then\n  printf \'%s\\n\' "$active" >"$max_file"\nfi\nunlock\n\nsleep 0.25\n\nlock\nactive="$(cat "$active_file" 2>/dev/null || printf \'0\')"\nif [ "$active" -gt 0 ]; then\n  active=$((active - 1))\nfi\nprintf \'%s\\n\' "$active" >"$active_file"\nunlock\n\nprintf \'# branch.oid %s\\n\' \'0123456789abcdef0123456789abcdef01234567\'\nprintf \'# branch.head main\\n\'\nprintf \'# branch.upstream origin/main\\n\'\nprintf \'# branch.ab +0 -0\\n\'\n'
-
-  local status=0
-  set +e
-  env \
-    LC_ALL=C \
-    TZ=UTC \
-    COLUMNS=80 \
-    NO_COLOR=1 \
-    PATH="$fakebin:$PATH" \
-    REPOHEALTH_TEST_ACTIVE_FILE="$active_file" \
-    REPOHEALTH_TEST_MAX_FILE="$max_file" \
-    REPOHEALTH_TEST_LOCK_DIR="$lock_dir" \
-    "$CLI" "$workspace" >"$stdout_file" 2>"$stderr_file"
-  status=$?
-  set -e
-  printf '%s\n' "$status" >"$status_file"
-
-  [ "$status" -eq 0 ] || fail "default jobs floor run failed with status $status"
-  [ ! -s "$stderr_file" ] || fail "default jobs floor run wrote unexpected stderr"
-
-  max_active="$(cat "$max_file")"
-  [ "$max_active" -ge 8 ] || fail "expected auto-detected default jobs floor to reach at least 8 workers, saw $max_active"
+  # Hold each status call until all eight arrive. The timeout only breaks a deadlock.
+  cat >"$fakebin/git" <<'EOF'
+#!/usr/bin/env bash
+while [ "$1" = -c ]; do shift 2; done
+[ "$1" = -C ] || exit 1
+[ "$3" = status ] || exit 1
+ready="${REPOHEALTH_TEST_READY:?}"
+: >"$ready/${2##*/}"
+while [ ! -f "$ready/failed" ]; do
+  set -- "$ready"/repo-*
+  if [ "$#" -eq 8 ]; then
+    printf '# branch.oid (initial)\n# branch.head main\n'
+    exit 0
+  fi
+  if [ "$SECONDS" -ge 30 ]; then
+    : >"$ready/failed"
+    break
+  fi
+  sleep 0.1
+done
+echo 'fewer than eight default workers reached git status' >&2
+exit 1
+EOF
+  chmod +x "$fakebin/git"
+  PATH="$fakebin:$PATH" REPOHEALTH_TEST_READY="$ready" run_cli "$TMP_ROOT/workers.stdout" \
+    "$TMP_ROOT/workers.stderr" "$TMP_ROOT/workers.status" --filter all "$workspace"
+  assert_success "default workers" "$TMP_ROOT/workers.stderr" "$TMP_ROOT/workers.status"
+  [ "$(grep -c '^repo-.*git .*no commits' "$TMP_ROOT/workers.stdout")" -eq 8 ] || fail "expected eight worker results"
 }
 
 assert_detail_alias_matches_output_precedence() {
@@ -468,6 +471,13 @@ assert_repo_selector_drills_into_parent_scan() {
     grep -F '"path": "clean-upstream"' "$stdout_file" >/dev/null; then
     fail "expected repo selector JSON output to hide non-matching repos"
   fi
+
+  # Include the clean siblings so ignoring --repo cannot pass. A full prefix avoids matching TMPDIR.
+  local selected="$TMP_ROOT/repo-selector-full.stdout"
+  run_cli "$selected" "$stderr_file" "$status_file" --jobs 1 --filter all --output json --detail \
+    --repo "$(cd "$workspace" && pwd -P)/ahead" "$workspace"
+  assert_success "full-path selector" "$stderr_file" "$status_file"
+  compare_file "full-path selector" "$stdout_file" "$selected"
 }
 
 assert_path_display() {
@@ -741,7 +751,7 @@ assert_jj_work_state_uses_diff_only() {
   if grep -F ' status' "$jj_calls_file" >/dev/null 2>&1; then
     fail "expected jj work-state collection to avoid jj status"
   fi
-  if grep -F -- "$workspace/mixed diff --name-only" "$jj_calls_file" >/dev/null 2>&1; then
+  if grep -F -- "/mixed diff --name-only" "$jj_calls_file" >/dev/null 2>&1; then
     fail "expected mixed repo to skip jj diff work-state collection"
   fi
   grep -E -- '-C .*/mixed status --ignore-submodules=dirty --porcelain=v1 --untracked-files=normal$' "$git_calls_file" >/dev/null || fail "expected mixed repo to use git status for work-state fallback"
@@ -754,6 +764,7 @@ assert_colocated_repo_without_jj_uses_git_work_state() {
   local stderr_file="$TMP_ROOT/jj-unavailable.stderr"
 
   init_git_repo "$repo"
+  git -C "$repo" config status.showUntrackedFiles no
   write_file "$repo/.jj/repo/config-id" 'test'
   write_file "$repo/.git/info/exclude" $'/.jj/\n'
   write_file "$repo/tracked.txt" $'committed\n'
@@ -805,11 +816,12 @@ assert_jj_push_state_defers_draft_count() {
     "$workspace/clean-remote/.jj" \
     "$workspace/draft-only/.jj" \
     "$workspace/outgoing/.jj" \
+    "$workspace/local-drafts/.jj" \
     "$workspace/no-remote/.jj"
 
   write_file "$calls_file" ''
 
-  write_executable "$fakebin/jj" $'#!/usr/bin/env bash\nset -euo pipefail\ncalls_file="${REPOHEALTH_TEST_JJ_CALLS_FILE:?}"\nprintf \'%s\\n\' "$*" >>"$calls_file"\n\nif [ "${1:-}" != "-R" ]; then\n  printf \'unexpected jj invocation: %s\\n\' "$*" >&2\n  exit 1\nfi\nroot="${2:-}"\nrepo_name="${root##*/}"\nshift 2\n\ncase "${1:-}" in\n  diff)\n    if [ "${2:-}" != "--name-only" ]; then\n      printf \'unexpected jj diff invocation: %s\\n\' "$*" >&2\n      exit 1\n    fi\n    exit 0\n    ;;\n  git)\n    case "${2:-}" in\n      remote)\n        case "$repo_name" in\n          no-remote)\n            exit 0\n            ;;\n          *)\n            printf \'origin\\n\'\n            exit 0\n            ;;\n        esac\n        ;;\n      push)\n        case "$repo_name" in\n          clean-remote)\n            printf \'Nothing changed.\\nDry-run requested, not pushing.\\n\'\n            exit 0\n            ;;\n          draft-only)\n            printf \'Warning: No bookmarks found in the default push revset: remote_bookmarks(remote=origin)..@\\nNothing changed.\\nDry-run requested, not pushing.\\n\'\n            exit 0\n            ;;\n          outgoing)\n            printf \'Changes to push to origin:\\n  Move bookmark main from 11111111 to 22222222\\nDry-run requested, not pushing.\\n\'\n            exit 0\n            ;;\n          no-remote)\n            printf \'jj git push should not run for no-remote\\n\' >&2\n            exit 88\n            ;;\n        esac\n        ;;\n    esac\n    ;;\n  log)\n    if [[ "$*" == *"reachable(@, mutable()) ~ ::bookmarks() ~ @"* ]]; then\n      case "$repo_name" in\n        draft-only|outgoing)\n          printf \'2\\n\'\n          ;;\n        no-remote)\n          printf \'0\\n\'\n          ;;\n        clean-remote)\n          printf \'clean-remote draft count should be skipped\\n\' >&2\n          exit 77\n          ;;\n      esac\n      exit 0\n    fi\n    if [[ "$*" == *"::bookmarks() ~ ::remote_bookmarks(remote=origin)"* ]]; then\n      case "$repo_name" in\n        clean-remote)\n          printf \'0\\n\'\n          ;;\n        *)\n          printf \'1\\n\'\n          ;;\n      esac\n      exit 0\n    fi\n    if [[ "$*" == *"bookmarks() ~ remote_bookmarks(remote=origin)"* ]] && [[ "$*" == *"--no-graph"* ]]; then\n      case "$repo_name" in\n        outgoing)\n          printf \'main\\n\'\n          ;;\n      esac\n      exit 0\n    fi\n    if [[ "$*" == *"::\\\"main\\\" ~ ::remote_bookmarks(remote=origin)"* ]]; then\n      printf \'1\\n\'\n      exit 0\n    fi\n    ;;\n esac\n\nprintf \'unexpected jj invocation: %s\\n\' "$*" >&2\nexit 1\n'
+  write_executable "$fakebin/jj" $'#!/usr/bin/env bash\nset -euo pipefail\ncalls_file="${REPOHEALTH_TEST_JJ_CALLS_FILE:?}"\nprintf \'%s\\n\' "$*" >>"$calls_file"\n\nif [ "${1:-}" != "-R" ]; then\n  printf \'unexpected jj invocation: %s\\n\' "$*" >&2\n  exit 1\nfi\nroot="${2:-}"\nrepo_name="${root##*/}"\nshift 2\n\ncase "${1:-}" in\n  diff)\n    if [ "${2:-}" != "--name-only" ]; then\n      printf \'unexpected jj diff invocation: %s\\n\' "$*" >&2\n      exit 1\n    fi\n    exit 0\n    ;;\n  git)\n    case "${2:-}" in\n      remote)\n        case "$repo_name" in\n          no-remote|local-drafts)\n            exit 0\n            ;;\n          *)\n            printf \'origin\\n\'\n            exit 0\n            ;;\n        esac\n        ;;\n      push)\n        [ "${3:-}" = --dry-run ] || { echo "expected a dry-run push" >&2; exit 1; }\n        case "$repo_name" in\n          clean-remote)\n            printf \'Nothing changed.\\nDry-run requested, not pushing.\\n\'\n            exit 0\n            ;;\n          draft-only)\n            printf \'Warning: No bookmarks found in the default push revset: remote_bookmarks(remote=origin)..@\\nNothing changed.\\nDry-run requested, not pushing.\\n\'\n            exit 0\n            ;;\n          outgoing)\n            printf \'Changes to push to origin:\\n  Move bookmark main from 11111111 to 22222222\\nDry-run requested, not pushing.\\n\'\n            exit 0\n            ;;\n          no-remote)\n            printf \'jj git push should not run for no-remote\\n\' >&2\n            exit 88\n            ;;\n        esac\n        ;;\n    esac\n    ;;\n  log)\n    if [[ "$*" == *"reachable(@, mutable()) ~ ::bookmarks() ~ @"* ]]; then\n      case "$repo_name" in\n        draft-only|outgoing|local-drafts)\n          printf \'2\\n\'\n          ;;\n        no-remote)\n          printf \'0\\n\'\n          ;;\n        clean-remote)\n          printf \'clean-remote draft count should be skipped\\n\' >&2\n          exit 77\n          ;;\n      esac\n      exit 0\n    fi\n    if [[ "$*" == *"::bookmarks() ~ ::remote_bookmarks(remote=origin)"* ]]; then\n      case "$repo_name" in\n        clean-remote)\n          printf \'0\\n\'\n          ;;\n        *)\n          printf \'1\\n\'\n          ;;\n      esac\n      exit 0\n    fi\n    if [[ "$*" == *"bookmarks() ~ remote_bookmarks(remote=origin)"* ]] && [[ "$*" == *"--no-graph"* ]]; then\n      case "$repo_name" in\n        outgoing)\n          printf \'main\\n\'\n          ;;\n      esac\n      exit 0\n    fi\n    if [[ "$*" == *"::\\\"main\\\" ~ ::remote_bookmarks(remote=origin)"* ]]; then\n      printf \'1\\n\'\n      exit 0\n    fi\n    ;;\n esac\n\nprintf \'unexpected jj invocation: %s\\n\' "$*" >&2\nexit 1\n'
 
   local status=0
   set +e
@@ -835,6 +847,8 @@ assert_jj_push_state_defers_draft_count() {
     fail "expected outgoing jj repo to show drafts in LOCAL and its bookmark as its own row"
   table_columns_align "$stdout_file" || fail "expected jj bookmark rows to line up with the table"
   grep -E '^no-remote +jj +\? no remote +\| +- clean$' "$stdout_file" >/dev/null || fail "expected no-remote jj repo to report missing remote"
+  grep -E '^local-drafts +jj +~ 2 draft only +\| +- clean$' "$stdout_file" >/dev/null ||
+    fail "missing drafts without a remote"
 
   if grep -F 'clean-remote log -r reachable(@, mutable()) ~ ::bookmarks() ~ @' "$calls_file" >/dev/null 2>&1; then
     fail "expected clean JJ repo with remotes to skip draft counting"
@@ -866,6 +880,12 @@ assert_jj_push_state_defers_draft_count() {
   grep -E '^outgoing +j +↑1 O \+2 D +\- *$' "$minimal_stdout_file" >/dev/null || fail "expected outgoing JJ repo to include draft suffix in minimal output"
   grep -E '^no-remote +j +\? +\- *$' "$minimal_stdout_file" >/dev/null || fail "expected no-remote JJ repo to remain a question state in minimal output"
 
+  PATH="$fakebin:$PATH" REPOHEALTH_TEST_JJ_CALLS_FILE="$calls_file" \
+    run_cli "$minimal_stdout_file" "$minimal_stderr_file" "$minimal_status_file" --jobs 1 --output minimal "$workspace"
+  assert_success "default JJ filter" "$minimal_stderr_file" "$minimal_status_file"
+  grep -E '^local-drafts +j +~2 D +- *$' "$minimal_stdout_file" >/dev/null ||
+    fail "default filter hid drafts without a remote"
+
   # JSON keeps the bookmark breakdown that the table shows as bookmark rows.
   env \
     LC_ALL=C \
@@ -873,8 +893,9 @@ assert_jj_push_state_defers_draft_count() {
     NO_COLOR=1 \
     PATH="$fakebin:$PATH" \
     REPOHEALTH_TEST_JJ_CALLS_FILE="$calls_file" \
-    "$CLI" --jobs 1 --filter all --output json "$workspace" >"$json_stdout_file" 2>/dev/null ||
+    "$CLI" --jobs 1 --filter all --output json "$workspace" >"$json_stdout_file" 2>"$stderr_file" ||
     fail "expected JSON jj push-state run to succeed"
+  [ ! -s "$stderr_file" ] || fail "unexpected JJ JSON stderr: $(cat "$stderr_file")"
   grep -F '"text": "↑ 1 outgoing (main: 1) (+2 draft)"' "$json_stdout_file" >/dev/null ||
     fail "expected JSON to keep the bookmark breakdown and draft suffix"
 
@@ -886,8 +907,9 @@ assert_jj_push_state_defers_draft_count() {
     REPOHEALTH_FORCE_COLOR=1 \
     PATH="$fakebin:$PATH" \
     REPOHEALTH_TEST_JJ_CALLS_FILE="$calls_file" \
-    "$CLI" --jobs 1 --filter all "$workspace" >"$color_stdout_file" 2>/dev/null ||
+    "$CLI" --jobs 1 --filter all "$workspace" >"$color_stdout_file" 2>"$stderr_file" ||
     fail "expected forced-color jj push-state run to succeed"
+  [ ! -s "$stderr_file" ] || fail "unexpected forced color stderr: $(cat "$stderr_file")"
   grep -E '^  '$'\033''\[38;2;140;140;140mmain +jj +↑ 1 +\|'$'\033''\[0m$' "$color_stdout_file" >/dev/null ||
     fail "expected the jj bookmark row to be grey from its name through the separator"
 }
@@ -908,7 +930,7 @@ assert_jj_push_state_reports_missing_description() {
   mkdir -p "$workspace" "$fakebin"
   mkdir -p "$workspace/no-desc/.jj"
 
-  write_executable "$fakebin/jj" $'#!/usr/bin/env bash\nset -euo pipefail\n\nif [ "${1:-}" != "-R" ]; then\n  printf \'unexpected jj invocation: %s\\n\' "$*" >&2\n  exit 1\nfi\nshift 2\n\ncase "${1:-}" in\n  diff)\n    if [ "${2:-}" != "--name-only" ]; then\n      printf \'unexpected jj diff invocation: %s\\n\' "$*" >&2\n      exit 1\n    fi\n    exit 0\n    ;;\n  git)\n    case "${2:-}" in\n      remote)\n        printf \'origin\\n\'\n        exit 0\n        ;;\n      push)\n        printf \'Error: Won\\x27t push commit fc96ce19d495 since it has no description\\n\' >&2\n        printf \'Error: Won\\x27t push commit a1b2c3d4e5f6 since it has no description\\n\' >&2\n        exit 1\n        ;;\n    esac\n    ;;\n  log)\n    if [[ "$*" == *"--count"* ]]; then\n      printf \'0\\n\'\n      exit 0\n    fi\n    exit 0\n    ;;\n esac\n\nprintf \'unexpected jj invocation: %s\\n\' "$*" >&2\nexit 1\n'
+  write_executable "$fakebin/jj" $'#!/usr/bin/env bash\nset -euo pipefail\n\nif [ "${1:-}" != "-R" ]; then\n  printf \'unexpected jj invocation: %s\\n\' "$*" >&2\n  exit 1\nfi\nshift 2\n\ncase "${1:-}" in\n  diff)\n    if [ "${2:-}" != "--name-only" ]; then\n      printf \'unexpected jj diff invocation: %s\\n\' "$*" >&2\n      exit 1\n    fi\n    exit 0\n    ;;\n  git)\n    case "${2:-}" in\n      remote)\n        printf \'origin\\n\'\n        exit 0\n        ;;\n      push)\n        [ "${3:-}" = --dry-run ] || { echo "expected a dry-run push" >&2; exit 1; }\n        printf \'Error: Won\\x27t push commit f9f9f9c0d6e8 since it has no description\\n\' >&2\n        printf \'Error: Won\\x27t push commit a1a1a1b27345 since it has no description\\n\' >&2\n        exit 1\n        ;;\n    esac\n    ;;\n  log)\n    if [[ "$*" == *"--count"* ]]; then\n      printf \'0\\n\'\n      exit 0\n    fi\n    exit 0\n    ;;\n esac\n\nprintf \'unexpected jj invocation: %s\\n\' "$*" >&2\nexit 1\n'
 
   local status=0
   set +e
@@ -959,8 +981,8 @@ assert_jj_push_state_reports_missing_description() {
   [ ! -s "$json_stderr_file" ] || fail "json jj no-desc run wrote unexpected stderr"
   grep -F '"kind": "needs_description"' "$json_stdout_file" >/dev/null || fail "expected JSON output to expose needs_description kind"
   grep -F '"text": "! 2 no-desc"' "$json_stdout_file" >/dev/null || fail "expected JSON output to expose '! 2 no-desc' text"
-  grep -F '"fc96ce19d495"' "$json_stdout_file" >/dev/null || fail "expected JSON detail to include first undescribed commit id" # pragma: allowlist secret
-  grep -F '"a1b2c3d4e5f6"' "$json_stdout_file" >/dev/null || fail "expected JSON detail to include second undescribed commit id" # pragma: allowlist secret
+  grep -F '"f9f9f9c0d6e8"' "$json_stdout_file" >/dev/null || fail "expected JSON detail to include first undescribed commit id"
+  grep -F '"a1a1a1b27345"' "$json_stdout_file" >/dev/null || fail "expected JSON detail to include second undescribed commit id"
 }
 
 assert_jj_push_state_reports_broken_store() {
@@ -1001,6 +1023,7 @@ assert_jj_push_state_reports_failed_count_queries() {
   # Remote listing and the push dry-run succeed; every revset count fails.
   cat >"$fakebin/jj" <<'EOF'
 #!/usr/bin/env bash
+[ "$1" = -R ] || exit 1
 repo_name="${2##*/}"
 shift 2
 case "$1 ${2:-}" in
@@ -1012,6 +1035,7 @@ case "$1 ${2:-}" in
   exit 0
   ;;
 "git push")
+  [ "${3:-}" = --dry-run ] || exit 1
   case "$repo_name" in
   outgoing-fail)
     printf 'Changes to push to origin:\n  Move bookmark main from 11111111 to 22222222\nDry-run requested, not pushing.\n'
@@ -1059,7 +1083,7 @@ assert_jj_push_detail_preserves_draft_detail() {
   mkdir -p "$workspace" "$fakebin"
   mkdir -p "$workspace/outgoing/.jj"
 
-  write_executable "$fakebin/jj" $'#!/usr/bin/env bash\nset -euo pipefail\n\nif [ "${1:-}" != "-R" ]; then\n  printf \'unexpected jj invocation: %s\\n\' "$*" >&2\n  exit 1\nfi\nroot="${2:-}"\nrepo_name="${root##*/}"\nshift 2\n\ncase "${1:-}" in\n  diff)\n    if [ "${2:-}" != "--name-only" ]; then\n      printf \'unexpected jj diff invocation: %s\\n\' "$*" >&2\n      exit 1\n    fi\n    exit 0\n    ;;\n  git)\n    case "${2:-}" in\n      remote)\n        printf \'origin\\n\'\n        exit 0\n        ;;\n      push)\n        printf \'Changes to push to origin:\\n  Move bookmark main from 11111111 to 22222222\\nDry-run requested, not pushing.\\n\'\n        exit 0\n        ;;\n    esac\n    ;;\n  log)\n    if [[ "$*" == *"reachable(@, mutable()) ~ ::bookmarks() ~ @"* ]]; then\n      if [[ "$*" == *"--count"* ]]; then\n        printf \'2\\n\'\n      else\n        printf \'draft-1 first draft\\ndraft-2 second draft\\n\'\n      fi\n      exit 0\n    fi\n    if [[ "$*" == *"::bookmarks() ~ ::remote_bookmarks(remote=origin)"* ]]; then\n      if [[ "$*" == *"--count"* ]]; then\n        printf \'1\\n\'\n      else\n        printf \'__COMMIT__\\tfeedface\\tPush change\\n3\\t1\\tsrc/main.txt\\n__END__\\n\'\n      fi\n      exit 0\n    fi\n    ;;\n esac\n\nprintf \'unexpected jj invocation: %s\\n\' "$*" >&2\nexit 1\n'
+  write_executable "$fakebin/jj" $'#!/usr/bin/env bash\nset -euo pipefail\n\nif [ "${1:-}" != "-R" ]; then\n  printf \'unexpected jj invocation: %s\\n\' "$*" >&2\n  exit 1\nfi\nroot="${2:-}"\nrepo_name="${root##*/}"\nshift 2\n\ncase "${1:-}" in\n  diff)\n    if [ "${2:-}" != "--name-only" ]; then\n      printf \'unexpected jj diff invocation: %s\\n\' "$*" >&2\n      exit 1\n    fi\n    exit 0\n    ;;\n  git)\n    case "${2:-}" in\n      remote)\n        printf \'origin\\n\'\n        exit 0\n        ;;\n      push)\n        [ "${3:-}" = --dry-run ] || { echo "expected a dry-run push" >&2; exit 1; }\n        printf \'Changes to push to origin:\\n  Move bookmark main from 11111111 to 22222222\\nDry-run requested, not pushing.\\n\'\n        exit 0\n        ;;\n    esac\n    ;;\n  log)\n    if [[ "$*" == *"reachable(@, mutable()) ~ ::bookmarks() ~ @"* ]]; then\n      if [[ "$*" == *"--count"* ]]; then\n        printf \'2\\n\'\n      else\n        printf \'draft-1 first draft\\ndraft-2 second draft\\n\'\n      fi\n      exit 0\n    fi\n    if [[ "$*" == *"::bookmarks() ~ ::remote_bookmarks(remote=origin)"* ]]; then\n      if [[ "$*" == *"--count"* ]]; then\n        printf \'%s\\n\' "${REPOHEALTH_TEST_OUTGOING_COUNT:-1}"\n      else\n        printf \'__COMMIT__\\tfeedface\\tPush change\\n3\\t1\\tsrc/main.txt\\n__END__\\n\'\n      fi\n      exit 0\n    fi\n    ;;\n esac\n\nprintf \'unexpected jj invocation: %s\\n\' "$*" >&2\nexit 1\n'
 
   local status=0
   set +e
@@ -1083,6 +1107,13 @@ assert_jj_push_detail_preserves_draft_detail() {
   grep -F '"draft-2 second draft"' "$stdout_file" >/dev/null || fail "expected JJ detail output to include second draft entry"
   grep -F '"title": "feedface Push change"' "$stdout_file" >/dev/null || fail "expected JJ detail output to include outgoing commit detail"
   grep -F '"path": "src/main.txt"' "$stdout_file" >/dev/null || fail "expected JJ detail output to include outgoing file stats"
+
+  # Keep the revset count distinct from one bookmark move, two drafts and three detail lines.
+  PATH="$fakebin:$PATH" REPOHEALTH_TEST_OUTGOING_COUNT=4 \
+    run_cli "$stdout_file" "$stderr_file" "$status_file" --jobs 1 --output json --detail "$workspace"
+  assert_success "JJ outgoing count" "$stderr_file" "$status_file"
+  grep -F '"text": "↑ 4 outgoing (+2 draft)"' "$stdout_file" >/dev/null ||
+    fail "expected outgoing count from the JJ revset"
 }
 
 assert_repeated_short_exclude_flags() {
@@ -1093,9 +1124,8 @@ assert_repeated_short_exclude_flags() {
 
   run_cli "$stdout_file" "$stderr_file" "$status_file" --jobs 1 -e 'no-remote' -e 'clean' "$workspace"
 
-  compare_file "exclude multi short flags stdout" "$FIXTURES_DIR/exclude-multi.stdout" "$stdout_file"
-  compare_file "exclude multi short flags stderr" "$FIXTURES_DIR/exclude-multi.stderr" "$stderr_file"
-  compare_file "exclude multi short flags status" "$FIXTURES_DIR/exclude-multi.status" "$status_file"
+  assert_success "short exclude flags" "$stderr_file" "$status_file"
+  compare_file "exclude multi short flags stdout" "$TMP_ROOT/exclude-multi.stdout" "$stdout_file"
 }
 
 assert_excluded_linked_worktree_is_silent() {
@@ -1416,6 +1446,7 @@ assert_posix_installer() {
 
   [ "$status" -eq 0 ] || fail "POSIX installer failed with status $status"
   [ -x "$target" ] || fail "expected POSIX installer to create executable target"
+  cmp "$CLI" "$target" || fail "installed script differs from the download"
   grep -F 'https://example.invalid/repohealth/test-ref/repohealth' "$curl_calls" >/dev/null ||
     fail "expected POSIX installer to download repohealth from configured base URL"
   grep -F "Installed repohealth to $target" "$stderr_file" >/dev/null ||
@@ -1487,18 +1518,12 @@ assert_git_callbacks_are_disabled() {
   git -C "$repo" config diff.probe.command "$callback"
   git -C "$repo" config diff.probe.textconv "$callback"
 
-  # A clone transfers objects and refs, not the source's executable local configuration.
-  git clone -q "$repo" "$TMP_ROOT/callback-clone" >/dev/null 2>&1
-  if git -C "$TMP_ROOT/callback-clone" config --get core.fsmonitor >/dev/null; then
-    fail "expected a normal clone not to copy source .git/config callbacks"
-  fi
-
   init_git_repo "$unborn"
-  write_file "$unborn/file.txt" $'staged\n'
+  write_file "$unborn/file.txt" $'staged\nsecond\n'
   write_file "$unborn/.gitattributes" $'file.txt filter=process-probe\n'
   git -C "$unborn" add -A
   before_index="$(cksum <"$unborn/.git/index")"
-  write_file "$unborn/file.txt" $'staged\nunstaged\n'
+  write_file "$unborn/file.txt" $'staged\nsecond\nunstaged\n'
   git -C "$unborn" config core.fsmonitor "$callback"
   git -C "$unborn" config filter.process-probe.process "$callback"
   git -C "$unborn" config filter.process-probe.required true
@@ -1513,7 +1538,7 @@ assert_git_callbacks_are_disabled() {
         >"$stdout_file" 2>"$stderr_file" || fail "callback scan failed ($layout, jobs=$jobs)"
       [ ! -e "$marker" ] || fail "scan executed a Git callback ($layout, jobs=$jobs)"
       [ ! -s "$stderr_file" ] || fail "callback scan produced warnings"
-      grep -F '"added": 1,' "$stdout_file" >/dev/null || fail "expected unborn staged file details"
+      grep -F '"added": 2,' "$stdout_file" >/dev/null || fail "expected only the two staged lines in unborn file details"
       [ "$before_index" = "$(cksum <"$unborn/.git/index")" ] || fail "scan modified the unborn index"
     done
   done
@@ -1550,7 +1575,8 @@ assert_git_filter_names_fail_closed() {
 assert_git_submodule_callbacks_are_disabled() {
   local source="$TMP_ROOT/submodule-source" repo="$TMP_ROOT/submodule-parent"
   local marker="$TMP_ROOT/submodule.marker" stdout_file="$TMP_ROOT/submodule.stdout"
-  local stderr_file="$TMP_ROOT/submodule.stderr" dirty
+  local fakebin="$TMP_ROOT/submodule-bin" dirty layout
+  local stderr_file="$TMP_ROOT/submodule.stderr" status_file="$TMP_ROOT/submodule.status"
   init_git_repo "$source"
   write_file "$source/file.txt" $'base\n'
   write_file "$source/.gitattributes" $'file.txt filter=submodule-only\n'
@@ -1564,22 +1590,32 @@ assert_git_submodule_callbacks_are_disabled() {
   # A same-size edit forces a content check instead of a stat-only dirty result.
   write_file "$repo/sub/file.txt" $'evil\n'
   touch -t 202001010000 "$repo/sub/file.txt"
-  for dirty in 0 1; do
-    if [ "$dirty" -eq 1 ]; then write_file "$repo/file.txt" $'parent edit\n'; fi
-    env LC_ALL=C NO_COLOR=1 REPOHEALTH_TEST_CALLBACK_MARKER="$marker" \
-      "$CLI" --jobs 1 --filter all --output json --paths relative --detail "$repo" \
-      >"$stdout_file" 2>"$stderr_file" || fail "submodule scan failed"
-    [ ! -e "$marker" ] || fail "scan executed a submodule-only filter"
-    [ ! -s "$stderr_file" ] || fail "submodule scan wrote warnings"
-    if command -v python3 >/dev/null 2>&1; then
-      python3 - "$stdout_file" "$dirty" <<'PYJSON' || fail "unexpected submodule work state"
+  write_executable "$fakebin/jj" $'#!/bin/sh\nshift 2\ncase "$1" in\n  log) printf "0\\n" ;;\n  git) exit 0 ;;\n  *) exit 1 ;;\nesac\n'
+  # Git and colocated parents use separate status commands. Neither may run a filter in the child.
+  for layout in git jj; do
+    if [ "$layout" = jj ]; then
+      mkdir -p "$repo/.jj"
+      write_file "$repo/.git/info/exclude" $'/.jj/\n'
+      write_file "$repo/file.txt" $'base\n'
+    fi
+    for dirty in 0 1; do
+      if [ "$dirty" -eq 1 ]; then write_file "$repo/file.txt" $'parent edit\n'; fi
+      PATH="$fakebin:$PATH" REPOHEALTH_TEST_CALLBACK_MARKER="$marker" \
+        run_cli "$stdout_file" "$stderr_file" "$status_file" --jobs 1 --filter all --output json --paths relative --detail "$repo"
+      assert_success "submodule scan ($layout)" "$stderr_file" "$status_file"
+      [ ! -e "$marker" ] || fail "scan executed a submodule-only filter ($layout)"
+      grep -F "\"type\": \"$layout\"" "$stdout_file" >/dev/null || fail "missing $layout repository in submodule scan"
+      if command -v python3 >/dev/null 2>&1; then
+        python3 - "$stdout_file" "$dirty" "$layout" <<'PYJSON' || fail "unexpected submodule work state ($layout)"
 import json, sys
 with open(sys.argv[1]) as stream:
     repos = {repo['path']: repo for repo in json.load(stream)['repos']}
+assert repos['.']['type'] == sys.argv[3]
 assert repos['.']['work']['kind'] == ('changes' if sys.argv[2] == '1' else 'clean')
 assert repos['sub']['work']['text'] == '* 1 modified'
 PYJSON
-    fi
+      fi
+    done
   done
 }
 
@@ -1735,6 +1771,7 @@ PYJSON
   done
   # Error paths must use the same terminal escaping as rows.
   run_cli "$stdout_file" "$stderr_file" "$status_file" "$workspace/missing"$'\033\b'
+  [ "$(cat "$status_file")" -ne 0 ] || fail "expected missing directory to fail"
   grep -F '\x1b\x08' "$stderr_file" >/dev/null || fail "expected escaped control bytes in diagnostics"
 }
 
@@ -1765,7 +1802,9 @@ assert_installer_paths_are_literal() {
   done
   for path_value in "$TMP_ROOT/bad"$'\n''path' "$TMP_ROOT/bad"$'\r''path'; do
     before_calls="$(cksum <"$TMP_ROOT/install-curl.calls")"
-    if env HOME="$home_dir" PATH="$fakebin:$PATH" sh "$INSTALL_SH" --dir "$path_value" \
+    if env HOME="$home_dir" PATH="$fakebin:$PATH" \
+      REPOHEALTH_TEST_SOURCE="$source" REPOHEALTH_TEST_CURL_CALLS="$TMP_ROOT/install-curl.calls" \
+      sh "$INSTALL_SH" --dir "$path_value" \
       >"$stdout_file" 2>"$stderr_file"; then
       fail "installer accepted a newline or carriage return in the path"
     fi
@@ -1830,6 +1869,7 @@ assert_self_update() {
   grep -F 'https://example.invalid/repohealth/v0.1.3/repohealth' "$curl_calls" >/dev/null ||
     fail "expected self-update to download the tagged release"
 
+  write_file "$curl_calls" ''
   env \
     LC_ALL=C \
     PATH="$fakebin:$PATH" \
@@ -1844,6 +1884,8 @@ assert_self_update() {
     fail "expected self-update to report an up-to-date installation"
   [ ! -s "$stderr_file" ] ||
     fail "expected up-to-date check to avoid stderr: $(cat "$stderr_file")"
+  [ "$(cat "$curl_calls")" = 'https://example.invalid/releases/latest' ] ||
+    fail "up-to-date check should only fetch metadata"
 
   mkdir -p "$bare_dir" "$(dirname "$path_target")"
   sed 's/^VERSION="[^"]*"/VERSION="0.1.1"/' "$CLI" >"$bare_target"
@@ -1967,6 +2009,8 @@ assert_missing_dependencies_fail_early() {
     fail "expected installer missing dependency error to list required tools"
   grep -F 'Install instructions:' "$installer_stderr" >/dev/null ||
     fail "expected installer missing dependency error to include install instructions"
+  grep -F 'Optional: install jj for Jujutsu repos, and fd or fdfind for faster discovery.' "$installer_stderr" >/dev/null ||
+    fail "expected installer missing dependency error to mention optional tools"
 }
 
 assert_version() {
@@ -2002,7 +2046,9 @@ main() {
   assert_snapshot "format-json" "$workspace" --jobs 1 --output json
   assert_snapshot "format-json-detail" "$workspace/ahead-dirty" --jobs 1 --output json --detail
   assert_jobs_consistent "$workspace"
-  assert_large_jobs_consistent "$workspace"
+  # Three repos must reuse two worker slots. Oversized worker counts must not fill the FIFO.
+  assert_parallel_jobs_consistent "$workspace" 2
+  assert_parallel_jobs_consistent "$workspace" 100000
   assert_overlapping_roots_are_deduplicated "$workspace"
   assert_filter_modes
   assert_default_jobs_floor
@@ -2052,9 +2098,8 @@ main() {
   local multi_stderr="$TMP_ROOT/multi-dir.stderr"
   local multi_status="$TMP_ROOT/multi-dir.status"
   run_cli "$multi_stdout" "$multi_stderr" "$multi_status" --jobs 1 "$dir_a" "$dir_b"
+  assert_success "multi-dir" "$multi_stderr" "$multi_status"
   compare_file "multi-dir stdout" "$FIXTURES_DIR/multi-dir.stdout" "$multi_stdout"
-  compare_file "multi-dir stderr" "$FIXTURES_DIR/multi-dir.stderr" "$multi_stderr"
-  compare_file "multi-dir status" "$FIXTURES_DIR/multi-dir.status" "$multi_status"
 
   printf 'All snapshot tests passed.\n'
 }

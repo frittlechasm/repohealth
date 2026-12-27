@@ -164,37 +164,40 @@ assert_snapshot() {
   esac
 }
 
+# The default snapshot is the --jobs 1 baseline, so it must run first on the same directory.
 assert_jobs_consistent() {
   local directory="$1"
-  local seq_stdout="$TMP_ROOT/jobs-seq.stdout"
-  local seq_stderr="$TMP_ROOT/jobs-seq.stderr"
-  local seq_status="$TMP_ROOT/jobs-seq.status"
+  local seq_stdout="$TMP_ROOT/default.stdout"
+  local seq_stderr="$TMP_ROOT/default.stderr"
+  local seq_status="$TMP_ROOT/default.status"
   local par_stdout="$TMP_ROOT/jobs-par.stdout"
   local par_stderr="$TMP_ROOT/jobs-par.stderr"
   local par_status="$TMP_ROOT/jobs-par.status"
 
-  run_cli "$seq_stdout" "$seq_stderr" "$seq_status" --jobs 1 "$directory"
   run_cli "$par_stdout" "$par_stderr" "$par_status" "$directory"
-  assert_success "serial scan" "$seq_stderr" "$seq_status"
 
   compare_file "jobs stdout" "$seq_stdout" "$par_stdout"
   compare_file "jobs stderr" "$seq_stderr" "$par_stderr"
   compare_file "jobs status" "$seq_status" "$par_status"
 }
 
+# Save the --jobs 1 --filter all output that the worker-count and overlapping-root checks share.
+capture_serial_all_baseline() {
+  run_cli "$TMP_ROOT/serial-all.stdout" "$TMP_ROOT/serial-all.stderr" "$TMP_ROOT/serial-all.status" \
+    --jobs 1 --filter all "$1"
+  assert_success "serial scan" "$TMP_ROOT/serial-all.stderr" "$TMP_ROOT/serial-all.status"
+}
+
 assert_parallel_jobs_consistent() {
   local directory="$1"
-  local seq_stdout="$TMP_ROOT/jobs-large-seq.stdout"
-  local seq_stderr="$TMP_ROOT/jobs-large-seq.stderr"
-  local seq_status="$TMP_ROOT/jobs-large-seq.status"
+  local seq_stdout="$TMP_ROOT/serial-all.stdout"
+  local seq_stderr="$TMP_ROOT/serial-all.stderr"
+  local seq_status="$TMP_ROOT/serial-all.status"
   local par_stdout="$TMP_ROOT/jobs-large-par.stdout"
   local par_stderr="$TMP_ROOT/jobs-large-par.stderr"
   local jobs="$2" status=0
   local pid
   local attempts=0
-
-  run_cli "$seq_stdout" "$seq_stderr" "$seq_status" --jobs 1 --filter all "$directory"
-  assert_success "serial scan" "$seq_stderr" "$seq_status"
 
   env LC_ALL=C TZ=UTC COLUMNS=80 NO_COLOR=1 \
     "$CLI" --jobs "$jobs" --filter all "$directory" >"$par_stdout" 2>"$par_stderr" &
@@ -223,14 +226,13 @@ assert_parallel_jobs_consistent() {
 
 assert_overlapping_roots_are_deduplicated() {
   local workspace="$1"
-  local baseline_stdout="$TMP_ROOT/overlapping-roots-baseline.stdout"
-  local baseline_stderr="$TMP_ROOT/overlapping-roots-baseline.stderr"
-  local baseline_status="$TMP_ROOT/overlapping-roots-baseline.status"
+  local baseline_stdout="$TMP_ROOT/serial-all.stdout"
+  local baseline_stderr="$TMP_ROOT/serial-all.stderr"
+  local baseline_status="$TMP_ROOT/serial-all.status"
   local stdout_file="$TMP_ROOT/overlapping-roots.stdout"
   local stderr_file="$TMP_ROOT/overlapping-roots.stderr"
   local status_file="$TMP_ROOT/overlapping-roots.status"
 
-  run_cli "$baseline_stdout" "$baseline_stderr" "$baseline_status" --jobs 1 --filter all "$workspace"
   run_cli "$stdout_file" "$stderr_file" "$status_file" --jobs 1 --filter all \
     "$workspace" "$workspace/ahead-dirty"
 
@@ -2046,6 +2048,7 @@ main() {
   assert_snapshot "format-json" "$workspace" --jobs 1 --output json
   assert_snapshot "format-json-detail" "$workspace/ahead-dirty" --jobs 1 --output json --detail
   assert_jobs_consistent "$workspace"
+  capture_serial_all_baseline "$workspace"
   # Three repos must reuse two worker slots. Oversized worker counts must not fill the FIFO.
   assert_parallel_jobs_consistent "$workspace" 2
   assert_parallel_jobs_consistent "$workspace" 100000

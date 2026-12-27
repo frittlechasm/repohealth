@@ -40,7 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/frittlechasm/repohealth/main/instal
 $env:REPOHEALTH_INSTALL_DIR="$HOME\bin"; iwr https://raw.githubusercontent.com/frittlechasm/repohealth/main/install.ps1 -UseB | iex
 ```
 
-For a local checkout, `chmod +x ./repohealth` is enough.
+Both installers default to `main`. To install a specific tag, set `REPOHEALTH_VERSION` before running the installer.
+From a checkout, run `./repohealth` directly.
 
 Requires `bash`, `find`, `awk`, and `git`. repohealth checks these at startup and exits with OS-specific install instructions before scanning if any
 are missing. On Windows, install Git for Windows or another Bash provider first. Optionally `jj` for Jujutsu repos, `fd` for faster discovery.
@@ -52,7 +53,18 @@ are missing. On Windows, install Git for Windows or another Bash provider first.
 ```
 
 If you omit directories, repohealth scans the current directory. Run `./repohealth --help` for all options.
-The default worker count follows the number of available CPUs, with a minimum of eight.
+The default worker count follows the number of available CPUs, with a minimum of eight. Use `--jobs 1` to scan serially.
+Git comparisons use local remote-tracking refs. Fetch separately before scanning if you need the latest remote state.
+
+### Use in scripts
+
+```bash
+repohealth --check --output json ~/code
+```
+
+`--check` returns 1 if any scanned repository needs attention, including changes, divergence, a missing upstream or a failed check.
+`--filter` and `--repo` change the displayed rows. A hidden repository can still cause exit status 1.
+Pass narrower directories or use `--exclude` to limit the scan itself.
 
 Update an installed copy to the latest GitHub release:
 
@@ -146,7 +158,7 @@ For scripts, use JSON detail output:
 
 ## How it works
 
-- Single self-contained Bash script — no build step, no daemon, no framework.
+- Runs as a single Bash script with no build step.
 - Discovers `.git` and `.jj` repos recursively; prefers `jj` when both exist at the same root.
 - Collects repo state with bounded parallel workers; renders in sorted path order for stable output.
 - Uses `fd`/`fdfind` when available for faster traversal, falls back to `find`.

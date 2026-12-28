@@ -15,6 +15,7 @@
 - Add or update behavioral tests for feature changes and bug fixes.
 - For CLI output changes, update affected snapshots in `tests/fixtures` and check narrow terminals.
 - `LC_ALL=C`, and color suppression when relevant. Review snapshot diffs.
+- While debugging, use `./tests/run self-update` for updates or `./tests/run install` for the POSIX installer.
 - Run `./tests/run` after changes; it must pass before the task is complete.
 - For performance changes, compare output and timings on the same workspace.
 - Use `tests/benchmark` for timing, not wall-clock assertions in regression tests.

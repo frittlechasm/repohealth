@@ -2021,6 +2021,12 @@ assert_version() {
   [ "$output" = "repohealth 0.1.6" ] || fail "expected version 0.1.6, got: $output"
 }
 
+run_installer_checks() {
+  # The literal-path cases reuse the download fixture from the POSIX installer test.
+  assert_posix_installer
+  assert_installer_paths_are_literal
+}
+
 main() {
   trap cleanup EXIT
 
@@ -2029,6 +2035,17 @@ main() {
   [ -d "$FIXTURES_DIR" ] || fail "fixtures directory is missing: $FIXTURES_DIR"
 
   TMP_ROOT="$(make_temp_dir)"
+
+  if [ "$#" -gt 0 ]; then
+    [ "$#" -eq 1 ] || fail "usage: ./tests/run [self-update|install]"
+    case "$1" in
+      self-update) assert_self_update ;;
+      install) run_installer_checks ;;
+      *) fail "usage: ./tests/run [self-update|install]" ;;
+    esac
+    printf 'Focused checks passed (%s). Run ./tests/run before finishing.\n' "$1"
+    return
+  fi
 
   local workspace
   workspace="$(build_workspace)"
@@ -2077,8 +2094,7 @@ main() {
   assert_table_wraps_before_cutting_statuses
   assert_status_colors_are_fixed_rgb
   assert_missing_dependencies_fail_early
-  assert_posix_installer
-  assert_installer_paths_are_literal
+  run_installer_checks
   assert_git_callbacks_are_disabled
   assert_git_filter_names_fail_closed
   assert_git_submodule_callbacks_are_disabled

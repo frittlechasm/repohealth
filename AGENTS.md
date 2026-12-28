@@ -16,7 +16,9 @@
 - For CLI output changes, update affected snapshots in `tests/fixtures` and check narrow terminals.
 - `LC_ALL=C`, and color suppression when relevant. Review snapshot diffs.
 - While debugging, use `./tests/run self-update` for updates or `./tests/run install` for the POSIX installer.
-- Run `./tests/run` after changes; it must pass before the task is complete.
+- Run `./tests/run` after changes. It runs four groups in parallel and must pass before finishing.
+- Use `./tests/run serial` to debug one group at a time. `UPDATE_SNAPSHOTS=1 ./tests/run` always runs serially.
+- Run `./tests/interrupt` after changing parallel cancellation or cleanup. It sends Ctrl-C during the run and again during cleanup.
 - For performance changes, compare output and timings on the same workspace.
 - Use `tests/benchmark` for timing, not wall-clock assertions in regression tests.
 

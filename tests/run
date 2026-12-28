@@ -12,6 +12,9 @@ TMP_ROOT=""
 UPDATE_SNAPSHOTS="${UPDATE_SNAPSHOTS:-0}"
 
 cleanup() {
+  trap '' INT TERM HUP
+  # An interrupted parent must not remove fixtures while background checks still use them.
+  wait || true
   if [ -n "${TMP_ROOT:-}" ] && [ -d "$TMP_ROOT" ]; then
     rm -rf "$TMP_ROOT"
   fi
@@ -2027,26 +2030,7 @@ run_installer_checks() {
   assert_installer_paths_are_literal
 }
 
-main() {
-  trap cleanup EXIT
-
-  [ -x "$CLI" ] || fail "repohealth is not executable: $CLI"
-  [ -x "$INSTALL_SH" ] || fail "install.sh is not executable: $INSTALL_SH"
-  [ -d "$FIXTURES_DIR" ] || fail "fixtures directory is missing: $FIXTURES_DIR"
-
-  TMP_ROOT="$(make_temp_dir)"
-
-  if [ "$#" -gt 0 ]; then
-    [ "$#" -eq 1 ] || fail "usage: ./tests/run [self-update|install]"
-    case "$1" in
-      self-update) assert_self_update ;;
-      install) run_installer_checks ;;
-      *) fail "usage: ./tests/run [self-update|install]" ;;
-    esac
-    printf 'Focused checks passed (%s). Run ./tests/run before finishing.\n' "$1"
-    return
-  fi
-
+check_scans() {
   local workspace
   workspace="$(build_workspace)"
 
@@ -2070,13 +2054,16 @@ main() {
   assert_parallel_jobs_consistent "$workspace" 2
   assert_parallel_jobs_consistent "$workspace" 100000
   assert_overlapping_roots_are_deduplicated "$workspace"
-  assert_filter_modes
-  assert_default_jobs_floor
   assert_detail_alias_matches_output_precedence "$workspace"
   assert_repo_selector_drills_into_parent_scan "$workspace"
-  assert_path_display
-  assert_repo_name_is_not_evaluated
-  assert_json_paths_stable
+  assert_repeated_short_exclude_flags "$workspace"
+  assert_table_status_columns_align "$workspace"
+  assert_missing_dependencies_fail_early
+}
+
+check_filters_and_jj() {
+  assert_filter_modes
+  assert_default_jobs_floor
   assert_jj_discovery_prefers_jj
   assert_jj_work_state_uses_diff_only
   assert_colocated_repo_without_jj_uses_git_work_state
@@ -2085,16 +2072,23 @@ main() {
   assert_jj_push_state_reports_broken_store
   assert_jj_push_state_reports_failed_count_queries
   assert_jj_push_detail_preserves_draft_detail
-  assert_repeated_short_exclude_flags "$workspace"
   assert_excluded_linked_worktree_is_silent
+}
+
+check_display_and_install() {
+  assert_path_display
+  assert_repo_name_is_not_evaluated
+  assert_json_paths_stable
   assert_table_shows_default_repo_name
-  assert_table_status_columns_align "$workspace"
   assert_table_pads_non_ascii_names
   assert_minimal_cut_arrow_keeps_width
   assert_table_wraps_before_cutting_statuses
   assert_status_colors_are_fixed_rgb
-  assert_missing_dependencies_fail_early
   run_installer_checks
+  assert_self_update
+}
+
+check_git() {
   assert_git_callbacks_are_disabled
   assert_git_filter_names_fail_closed
   assert_git_submodule_callbacks_are_disabled
@@ -2102,7 +2096,6 @@ main() {
   assert_git_upstream_is_not_an_option
   assert_malformed_numstat_is_not_evaluated
   assert_control_byte_output
-  assert_self_update
 
   # multi-directory: scan two separate roots
   local dir_a="$TMP_ROOT/multi-a"
@@ -2119,6 +2112,102 @@ main() {
   run_cli "$multi_stdout" "$multi_stderr" "$multi_status" --jobs 1 "$dir_a" "$dir_b"
   assert_success "multi-dir" "$multi_stderr" "$multi_status"
   compare_file "multi-dir stdout" "$FIXTURES_DIR/multi-dir.stdout" "$multi_stdout"
+}
+
+run_group() {
+  local TMP_ROOT="$TMP_ROOT/$1"
+  mkdir "$TMP_ROOT"
+  "check_$1"
+}
+
+cancel_parallel() {
+  trap '' INT TERM HUP
+  set +m
+  local pid group_ids deadline
+  # Include jobs interrupted between launch and recording $!.
+  group_ids="$(jobs -p)"
+  for pid in $group_ids; do
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+
+  # wait reaps the leaders only. Give their descendants a shared grace period
+  # to finish writing before the EXIT trap removes the fixtures.
+  wait || true
+  deadline=$((SECONDS + 5))
+  for pid in $group_ids; do
+    while kill -0 -- "-$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+      sleep 0.02
+    done
+  done
+  exit "$1"
+}
+
+run_full_suite() {
+  local groups=(scans filters_and_jj display_and_install git)
+  local pids=() group index failed=0
+
+  if [ "$1" = serial ] || [ "$UPDATE_SNAPSHOTS" = 1 ]; then
+    # Keep the parent cleanup trap outside the group's local TMP_ROOT on failure.
+    for group in "${groups[@]}"; do
+      (run_group "$group")
+    done
+    return
+  fi
+
+  trap 'cancel_parallel 130' INT
+  trap 'cancel_parallel 143' TERM
+  trap 'cancel_parallel 129' HUP
+
+  # Give each worker its own process group. Its descendants must stay in that group.
+  set -m
+  for group in "${groups[@]}"; do
+    (
+      set +m
+      run_group "$group"
+    ) </dev/null >"$TMP_ROOT/$group.out" 2>"$TMP_ROOT/$group.err" &
+    pids+=("$!")
+  done
+  set +m
+
+  # Collect every status and replay diagnostics in group order, even after a failure.
+  for index in "${!groups[@]}"; do
+    group="${groups[$index]}"
+    if ! wait "${pids[$index]}"; then
+      printf 'FAIL: %s checks failed\n' "$group" >&2
+      failed=1
+    fi
+    cat "$TMP_ROOT/$group.out"
+    cat "$TMP_ROOT/$group.err" >&2
+  done
+  return "$failed"
+}
+
+main() {
+  trap cleanup EXIT
+
+  [ -x "$CLI" ] || fail "repohealth is not executable: $CLI"
+  [ -x "$INSTALL_SH" ] || fail "install.sh is not executable: $INSTALL_SH"
+  [ -d "$FIXTURES_DIR" ] || fail "fixtures directory is missing: $FIXTURES_DIR"
+
+  TMP_ROOT="$(make_temp_dir)"
+  # Let suite cleanup remove scratch files left by interrupted commands.
+  export TMPDIR="$TMP_ROOT"
+
+  local usage="usage: ./tests/run [serial|self-update|install]"
+  if [ "$#" -eq 0 ]; then
+    run_full_suite parallel
+  elif [ "$#" -eq 1 ] && [ "$1" = serial ]; then
+    run_full_suite serial
+  else
+    [ "$#" -eq 1 ] || fail "$usage"
+    case "$1" in
+      self-update) assert_self_update ;;
+      install) run_installer_checks ;;
+      *) fail "$usage" ;;
+    esac
+    printf 'Focused checks passed (%s). Run ./tests/run before finishing.\n' "$1"
+    return
+  fi
 
   printf 'All snapshot tests passed.\n'
 }

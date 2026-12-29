@@ -25,11 +25,6 @@ fail() {
   exit 1
 }
 
-make_temp_dir() {
-  local base="${TMPDIR:-/tmp}"
-  mktemp -d "$base/repohealth-tests.XXXXXX"
-}
-
 write_file() {
   local path="$1"
   local content="$2"
@@ -2189,27 +2184,24 @@ main() {
   [ -x "$INSTALL_SH" ] || fail "install.sh is not executable: $INSTALL_SH"
   [ -d "$FIXTURES_DIR" ] || fail "fixtures directory is missing: $FIXTURES_DIR"
 
-  TMP_ROOT="$(make_temp_dir)"
+  TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/repohealth-tests.XXXXXX")"
   # Let suite cleanup remove scratch files left by interrupted commands.
   export TMPDIR="$TMP_ROOT"
 
   local usage="usage: ./tests/run [serial|self-update|install]"
-  if [ "$#" -eq 0 ]; then
-    run_full_suite parallel
-  elif [ "$#" -eq 1 ] && [ "$1" = serial ]; then
-    run_full_suite serial
-  else
-    [ "$#" -eq 1 ] || fail "$usage"
-    case "$1" in
-      self-update) assert_self_update ;;
-      install) run_installer_checks ;;
-      *) fail "$usage" ;;
-    esac
-    printf 'Focused checks passed (%s). Run ./tests/run before finishing.\n' "$1"
+  [ "$#" -le 1 ] || fail "$usage"
+  if [ "$#" -eq 0 ] || [ "$1" = serial ]; then
+    run_full_suite "${1-parallel}"
+    printf 'All snapshot tests passed.\n'
     return
   fi
 
-  printf 'All snapshot tests passed.\n'
+  case "$1" in
+    self-update) assert_self_update ;;
+    install) run_installer_checks ;;
+    *) fail "$usage" ;;
+  esac
+  printf 'Focused checks passed (%s). Run ./tests/run before finishing.\n' "$1"
 }
 
 main "$@"

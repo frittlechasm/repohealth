@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise snapshot selection with disposable fixtures so mismatches never edit the originals.
+# Exercise focused checks with disposable fixtures so mismatches never edit the originals.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -14,7 +14,15 @@ cat > "$work/repohealth" <<'CLI'
 #!/usr/bin/env bash
 # The last argument is the temporary workspace path.
 options="${*:1:$#-1}"
-printf '%s\n' "$options" >> "$CALLS"
+if [ "${TRACE_DISPLAY:-0}" = 1 ]; then
+  workspace="${!#}"
+  printf '%s\n' "${workspace##*/}" >> "$CALLS"
+  if [ "${BREAK_WRAP:-0}" = 1 ] && [ "$COLUMNS" = 50 ]; then
+    exit 1
+  fi
+else
+  printf '%s\n' "$options" >> "$CALLS"
+fi
 if [[ "${BREAK_FILTER:-0}" = 1 && "$options" = *" --filter dirty" ]]; then
   echo 'unexpected filtered output'
 fi
@@ -25,20 +33,55 @@ runner="$work/tests/run"
 
 reject() {
   : > "$CALLS"
-  if "$runner" snapshot "$@" > "$work/out" 2>&1 || [ -s "$CALLS" ] || ! grep -q '^FAIL:' "$work/out"; then
-    printf 'Expected snapshot request to be rejected: %s\n' "$*" >&2
+  if "$runner" "$@" > "$work/out" 2>&1 || [ -s "$CALLS" ] || ! grep -q '^FAIL:' "$work/out"; then
+    printf 'Expected focused request to be rejected: %s\n' "$*" >&2
     cat "$work/out" >&2
     exit 1
   fi
 }
 
-reject
-reject ''
-reject '*'
-reject '../fixtures/default'
-reject multi-dir
-reject format-json detail
-UPDATE_SNAPSHOTS=1 reject format-json
+reject snapshot
+reject snapshot ''
+reject snapshot '*'
+reject snapshot '../fixtures/default'
+reject snapshot multi-dir
+reject snapshot format-json detail
+UPDATE_SNAPSHOTS=1 reject snapshot format-json
+
+reject display
+reject display ''
+reject display '*'
+reject display unknown
+reject display wrap colors
+UPDATE_SNAPSHOTS=1 reject display wrap
+
+# Check which workspaces were scanned, independent of scan order and repetitions.
+check_display() {
+  local name="$1"
+  shift
+  : > "$CALLS"
+  TRACE_DISPLAY=1 "$runner" display "$name"
+  printf '%s\n' "$@" | LC_ALL=C sort -u > "$work/expected"
+  LC_ALL=C sort -u "$CALLS" > "$work/actual"
+  diff -u "$work/expected" "$work/actual"
+}
+
+check_display paths path-display-workspace path-root-b
+check_display json-paths json-paths-workspace json-multi-b json-root-b
+check_display names table-width-workspace
+check_display unicode table-non-ascii-workspace
+check_display minimal minimal-cut-workspace
+check_display wrap table-status-width-workspace
+check_display colors color-workspace
+
+if TRACE_DISPLAY=1 BREAK_WRAP=1 "$runner" display wrap > "$work/out" 2>&1; then
+  echo 'A broken narrow table passed' >&2
+  exit 1
+fi
+grep -Fx 'FAIL: expected narrow table-status-width run to succeed' "$work/out" >/dev/null || {
+  cat "$work/out" >&2
+  exit 1
+}
 
 check_snapshot() {
   local name="$1"
@@ -78,4 +121,4 @@ BREAK_FILTER=1 expect_mismatch minimal-dirty
 printf 'mismatch\n' > "$work/tests/fixtures/format-json.stdout"
 check_snapshot detail '--jobs 1 --output detail'
 expect_mismatch format-json
-echo 'Focused snapshot selection passed.'
+echo 'Focused display and snapshot selection passed.'

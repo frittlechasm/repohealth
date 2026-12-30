@@ -576,7 +576,9 @@ assert_path_display() {
   local excl_stderr="$TMP_ROOT/path-exclude.stderr"
   local excl_status="$TMP_ROOT/path-exclude.status"
   run_cli "$excl_stdout" "$excl_stderr" "$excl_status" --jobs 1 --filter all --exclude 'parent/child' "$workspace"
-  [ ! -s "$excl_stderr" ] || fail "expected --exclude relative-path run to avoid stderr"
+  assert_success "relative-path exclusion" "$excl_stderr" "$excl_status"
+  grep -E '^apps/service +git ' "$excl_stdout" >/dev/null ||
+    fail "expected --exclude to keep apps/service"
   if grep -F 'nested-repo' "$excl_stdout" >/dev/null 2>&1; then
     fail "expected --exclude to match against relative path and exclude nested-repo"
   fi
@@ -2096,6 +2098,19 @@ check_filters_and_jj() {
   assert_excluded_linked_worktree_is_silent
 }
 
+check_display() {
+  case "$1" in
+    paths) assert_path_display ;;
+    json-paths) assert_json_paths_stable ;;
+    names) assert_table_shows_default_repo_name ;;
+    unicode) assert_table_pads_non_ascii_names ;;
+    minimal) assert_minimal_cut_arrow_keeps_width ;;
+    wrap) assert_table_wraps_before_cutting_statuses ;;
+    colors) assert_status_colors_are_fixed_rgb ;;
+    *) fail "unknown display check: $1 (use paths, json-paths, names, unicode, minimal, wrap or colors)" ;;
+  esac
+}
+
 check_display_and_install() {
   assert_path_display
   assert_repo_name_is_not_evaluated
@@ -2214,12 +2229,17 @@ main() {
   # Let suite cleanup remove scratch files left by interrupted commands.
   export TMPDIR="$TMP_ROOT"
 
-  local usage="usage: ./tests/run [serial|self-update|install|snapshot NAME]"
-  if [ "${1-}" = snapshot ]; then
+  local usage="usage: ./tests/run [serial|self-update|install|snapshot NAME|display NAME]"
+  if [ "${1-}" = display ] || [ "${1-}" = snapshot ]; then
     [ "$#" -eq 2 ] && [ -n "$2" ] || fail "$usage"
     [ "$UPDATE_SNAPSHOTS" != 1 ] || fail "Use the full suite to update snapshots."
-    check_scans "$2"
-    printf 'Snapshot passed (%s). Run ./tests/run before finishing.\n' "$2"
+    if [ "$1" = display ]; then
+      check_display "$2"
+      printf 'Display check passed (%s). Run ./tests/run before finishing.\n' "$2"
+    else
+      check_scans "$2"
+      printf 'Snapshot passed (%s). Run ./tests/run before finishing.\n' "$2"
+    fi
     return
   fi
   [ "$#" -le 1 ] || fail "$usage"

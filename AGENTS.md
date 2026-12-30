@@ -16,6 +16,8 @@
 - For CLI output changes, update affected snapshots in `tests/fixtures` and check narrow terminals.
 - `LC_ALL=C`, and color suppression when relevant. Review snapshot diffs.
 - While debugging, use `./tests/run self-update` for updates or `./tests/run install` for the POSIX installer.
+- Run one scan snapshot with `./tests/run snapshot format-json`. See `check_scans` for names. Use the full suite to update snapshots.
+- Run `./tests/focused` after changing snapshot selection.
 - Run `./tests/run` after changes. It runs four groups in parallel and must pass before finishing.
 - Use `./tests/run serial` to debug one group at a time. `UPDATE_SNAPSHOTS=1 ./tests/run` always runs serially.
 - Run `./tests/interrupt` after changing parallel cancellation or cleanup. It sends Ctrl-C during the run and again during cleanup.

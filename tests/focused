@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Exercise snapshot selection with disposable fixtures so mismatches never edit the originals.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/repohealth-focused.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/tests"
+cp "$root/tests/run" "$work/tests/"
+cp -R "$root/tests/fixtures" "$work/tests/"
+cp "$root/install.sh" "$work/"
+export REAL_CLI="$root/repohealth" CALLS="$work/calls" UPDATE_SNAPSHOTS=0
+cat > "$work/repohealth" <<'CLI'
+#!/usr/bin/env bash
+# The last argument is the temporary workspace path.
+options="${*:1:$#-1}"
+printf '%s\n' "$options" >> "$CALLS"
+if [[ "${BREAK_FILTER:-0}" = 1 && "$options" = *" --filter dirty" ]]; then
+  echo 'unexpected filtered output'
+fi
+exec "$REAL_CLI" "$@"
+CLI
+chmod +x "$work/repohealth"
+runner="$work/tests/run"
+
+reject() {
+  : > "$CALLS"
+  if "$runner" snapshot "$@" > "$work/out" 2>&1 || [ -s "$CALLS" ] || ! grep -q '^FAIL:' "$work/out"; then
+    printf 'Expected snapshot request to be rejected: %s\n' "$*" >&2
+    cat "$work/out" >&2
+    exit 1
+  fi
+}
+
+reject
+reject ''
+reject '*'
+reject '../fixtures/default'
+reject multi-dir
+reject format-json detail
+UPDATE_SNAPSHOTS=1 reject format-json
+
+check_snapshot() {
+  local name="$1"
+  shift
+  : > "$CALLS"
+  "$runner" snapshot "$name"
+  printf '%s\n' "$@" > "$work/expected"
+  diff -u "$work/expected" "$CALLS"
+}
+
+expect_mismatch() {
+  if "$runner" snapshot "$1" > "$work/out" 2>&1; then
+    echo "A broken snapshot passed: $1" >&2
+    exit 1
+  fi
+  grep -Fx "Snapshot mismatch: $1 stdout" "$work/out" >/dev/null || {
+    cat "$work/out" >&2
+    exit 1
+  }
+}
+
+check_snapshot empty '--jobs 1'
+check_snapshot default '--jobs 1'
+check_snapshot minimal '--jobs 1 --output minimal'
+check_snapshot dirty '--jobs 1' '--jobs 1 --filter dirty'
+check_snapshot minimal-dirty '--jobs 1 --output minimal' '--jobs 1 --output minimal --filter dirty'
+check_snapshot exclude-single '--jobs 1 --exclude no-remote'
+check_snapshot exclude-multi '--jobs 1 --exclude no-remote --exclude clean'
+check_snapshot detail-fancy '--jobs 1 --output fancy-detail'
+check_snapshot format-json '--jobs 1 --output json'
+check_snapshot format-json-detail '--jobs 1 --output json --detail'
+
+BREAK_FILTER=1 expect_mismatch dirty
+BREAK_FILTER=1 expect_mismatch minimal-dirty
+
+# Only the selected snapshot should observe a broken JSON fixture.
+printf 'mismatch\n' > "$work/tests/fixtures/format-json.stdout"
+check_snapshot detail '--jobs 1 --output detail'
+expect_mismatch format-json
+echo 'Focused snapshot selection passed.'

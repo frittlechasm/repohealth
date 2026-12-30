@@ -43,7 +43,7 @@ init_git_repo() {
   local path="$1"
   mkdir -p "$path"
   if ! git init --initial-branch=main "$path" >/dev/null 2>&1; then
-    git init "$path" >/dev/null 2>&1
+    git init "$path" >/dev/null 2>&1 || fail "could not initialize test repository $path"
     git -C "$path" checkout -b main >/dev/null 2>&1 || git -C "$path" branch -M main >/dev/null 2>&1
   fi
   git -C "$path" config user.name "Repohealth Tests"
@@ -53,8 +53,8 @@ init_git_repo() {
 init_bare_repo() {
   local path="$1"
   mkdir -p "$(dirname "$path")"
-  git init --bare "$path" >/dev/null 2>&1
-  git -C "$path" symbolic-ref HEAD refs/heads/main
+  git init --bare "$path" >/dev/null 2>&1 || fail "could not initialize bare test repository $path"
+  git -C "$path" symbolic-ref HEAD refs/heads/main || fail "could not set HEAD in test repository $path"
 }
 
 commit_all() {
@@ -68,11 +68,11 @@ commit_all() {
     GIT_COMMITTER_NAME="Repohealth Tests" \
     GIT_COMMITTER_EMAIL="repohealth-tests@example.com" \
     GIT_COMMITTER_DATE="$stamp" \
-    git -C "$repo" commit -m "$message" >/dev/null 2>&1
+    git -C "$repo" commit -m "$message" >/dev/null 2>&1 || fail "could not commit in test repository $repo"
 }
 
 build_workspace() {
-  local workspace="$TMP_ROOT/workspace"
+  local workspace="$1"
   local remotes="$TMP_ROOT/remotes"
   mkdir -p "$workspace" "$remotes"
 
@@ -81,14 +81,14 @@ build_workspace() {
   write_file "$workspace/clean-upstream/README.md" $'clean repo\n'
   commit_all "$workspace/clean-upstream" "Initial clean commit" "2024-01-01T00:00:00 +0000"
   git -C "$workspace/clean-upstream" remote add origin "$remotes/clean-upstream.git"
-  git -C "$workspace/clean-upstream" push -u origin main >/dev/null 2>&1
+  git -C "$workspace/clean-upstream" push -u origin main >/dev/null 2>&1 || fail "could not push clean-upstream to its local test remote"
 
   init_bare_repo "$remotes/ahead-dirty.git"
   init_git_repo "$workspace/ahead-dirty"
   write_file "$workspace/ahead-dirty/tracked.txt" $'alpha\n'
   commit_all "$workspace/ahead-dirty" "Initial upstream commit" "2024-01-02T00:00:00 +0000"
   git -C "$workspace/ahead-dirty" remote add origin "$remotes/ahead-dirty.git"
-  git -C "$workspace/ahead-dirty" push -u origin main >/dev/null 2>&1
+  git -C "$workspace/ahead-dirty" push -u origin main >/dev/null 2>&1 || fail "could not push ahead-dirty to its local test remote"
   write_file "$workspace/ahead-dirty/tracked.txt" $'alpha\nbeta\n'
   commit_all "$workspace/ahead-dirty" "Add beta line" "2024-01-03T00:00:00 +0000"
   write_file "$workspace/ahead-dirty/tracked.txt" $'alpha\nbeta\nworktree\n'
@@ -97,8 +97,6 @@ build_workspace() {
   init_git_repo "$workspace/no-remote"
   write_file "$workspace/no-remote/local.txt" $'local only\n'
   commit_all "$workspace/no-remote" "Local only commit" "2024-01-04T00:00:00 +0000"
-
-  printf '%s' "$workspace"
 }
 
 run_cli() {
@@ -2025,24 +2023,52 @@ run_installer_checks() {
   assert_installer_paths_are_literal
 }
 
+run_scan_snapshot() {
+  local workspace="$1" name="$2"
+  case "$name" in
+    empty) assert_snapshot "$name" "$TMP_ROOT/empty" --jobs 1 ;;
+    default) assert_snapshot "$name" "$workspace" --jobs 1 ;;
+    minimal) assert_snapshot "$name" "$workspace" --jobs 1 --output minimal ;;
+    dirty) assert_snapshot "$name" "$workspace" --jobs 1 --filter dirty ;;
+    minimal-dirty) assert_snapshot "$name" "$workspace" --jobs 1 --output minimal --filter dirty ;;
+    exclude-single) assert_snapshot "$name" "$workspace" --jobs 1 --exclude 'no-remote' ;;
+    exclude-multi) assert_snapshot "$name" "$workspace" --jobs 1 --exclude 'no-remote' --exclude 'clean' ;;
+    detail) assert_snapshot "$name" "$workspace/ahead-dirty" --jobs 1 --output detail ;;
+    detail-fancy) assert_snapshot "$name" "$workspace/ahead-dirty" --jobs 1 --output fancy-detail ;;
+    format-json) assert_snapshot "$name" "$workspace" --jobs 1 --output json ;;
+    format-json-detail) assert_snapshot "$name" "$workspace/ahead-dirty" --jobs 1 --output json --detail ;;
+    *) fail "unknown scan snapshot: $name" ;;
+  esac
+}
+
 check_scans() {
-  local workspace
-  workspace="$(build_workspace)"
+  local workspace="$TMP_ROOT/workspace" name
+  local snapshots=(empty default minimal dirty minimal-dirty exclude-single exclude-multi
+                   detail detail-fancy format-json format-json-detail)
 
   mkdir -p "$TMP_ROOT/empty"
+  if [ "$#" -eq 1 ]; then
+    for name in "${snapshots[@]}"; do
+      [ "$name" = "$1" ] || continue
+      if [ "$name" != empty ]; then
+        build_workspace "$workspace"
+      fi
+      # Filtered snapshots compare with the corresponding unfiltered output.
+      case "$name" in
+        dirty) run_scan_snapshot "$workspace" default ;;
+        minimal-dirty) run_scan_snapshot "$workspace" minimal ;;
+      esac
+      run_scan_snapshot "$workspace" "$name"
+      return
+    done
+    fail "unknown scan snapshot: $1"
+  fi
 
+  build_workspace "$workspace"
   assert_version
-  assert_snapshot "empty" "$TMP_ROOT/empty" --jobs 1
-  assert_snapshot "default" "$workspace" --jobs 1
-  assert_snapshot "minimal" "$workspace" --jobs 1 --output minimal
-  assert_snapshot "dirty" "$workspace" --jobs 1 --filter dirty
-  assert_snapshot "minimal-dirty" "$workspace" --jobs 1 --output minimal --filter dirty
-  assert_snapshot "exclude-single" "$workspace" --jobs 1 --exclude 'no-remote'
-  assert_snapshot "exclude-multi" "$workspace" --jobs 1 --exclude 'no-remote' --exclude 'clean'
-  assert_snapshot "detail" "$workspace/ahead-dirty" --jobs 1 --output detail
-  assert_snapshot "detail-fancy" "$workspace/ahead-dirty" --jobs 1 --output fancy-detail
-  assert_snapshot "format-json" "$workspace" --jobs 1 --output json
-  assert_snapshot "format-json-detail" "$workspace/ahead-dirty" --jobs 1 --output json --detail
+  for name in "${snapshots[@]}"; do
+    run_scan_snapshot "$workspace" "$name"
+  done
   assert_jobs_consistent "$workspace"
   capture_serial_all_baseline "$workspace"
   # Three repos must reuse two worker slots. Oversized worker counts must not fill the FIFO.
@@ -2188,7 +2214,14 @@ main() {
   # Let suite cleanup remove scratch files left by interrupted commands.
   export TMPDIR="$TMP_ROOT"
 
-  local usage="usage: ./tests/run [serial|self-update|install]"
+  local usage="usage: ./tests/run [serial|self-update|install|snapshot NAME]"
+  if [ "${1-}" = snapshot ]; then
+    [ "$#" -eq 2 ] && [ -n "$2" ] || fail "$usage"
+    [ "$UPDATE_SNAPSHOTS" != 1 ] || fail "Use the full suite to update snapshots."
+    check_scans "$2"
+    printf 'Snapshot passed (%s). Run ./tests/run before finishing.\n' "$2"
+    return
+  fi
   [ "$#" -le 1 ] || fail "$usage"
   if [ "$#" -eq 0 ] || [ "$1" = serial ]; then
     run_full_suite "${1-parallel}"

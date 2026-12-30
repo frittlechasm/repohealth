@@ -28,7 +28,7 @@ fail() {
 write_file() {
   local path="$1"
   local content="$2"
-  mkdir -p "$(dirname "$path")"
+  [ -d "${path%/*}" ] || mkdir -p "$(dirname "$path")"
   printf '%s' "$content" >"$path"
 }
 

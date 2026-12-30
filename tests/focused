@@ -3,14 +3,20 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-work="$(mktemp -d "${TMPDIR:-/tmp}/repohealth-focused.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
-mkdir "$work/tests"
-cp "$root/tests/run" "$work/tests/"
-cp -R "$root/tests/fixtures" "$work/tests/"
-cp "$root/install.sh" "$work/"
-export REAL_CLI="$root/repohealth" CALLS="$work/calls" UPDATE_SNAPSHOTS=0
-cat > "$work/repohealth" <<'CLI'
+source "$root/tests/groups.bash"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/repohealth-focused.XXXXXX")"
+trap cleanup EXIT
+export TMPDIR="$TMP_ROOT" REAL_CLI="$root/repohealth" UPDATE_SNAPSHOTS=0
+
+run_group() {
+  local work="$TMP_ROOT/$1"
+  local runner="$work/tests/run"
+  export CALLS="$work/calls" REPOHEALTH_FOCUSED_TMPDIR="$TMP_ROOT"
+  mkdir -p "$work/tests"
+  cp "$root/tests/run" "$root/tests/groups.bash" "$work/tests/"
+  cp -R "$root/tests/fixtures" "$work/tests/"
+  cp "$root/install.sh" "$work/"
+  cat > "$work/repohealth" <<'CLI'
 #!/usr/bin/env bash
 # The last argument is the temporary workspace path.
 options="${*:1:$#-1}"
@@ -31,8 +37,9 @@ if [[ "${BREAK_FILTER:-0}" = 1 && "$options" = *" --filter dirty" ]]; then
 fi
 exec "$REAL_CLI" "$@"
 CLI
-chmod +x "$work/repohealth"
-runner="$work/tests/run"
+  chmod +x "$work/repohealth"
+  "check_$1"
+}
 
 reject() {
   : > "$CALLS"
@@ -42,28 +49,6 @@ reject() {
     exit 1
   fi
 }
-
-reject snapshot
-reject snapshot ''
-reject snapshot '*'
-reject snapshot '../fixtures/default'
-reject snapshot multi-dir
-reject snapshot format-json detail
-UPDATE_SNAPSHOTS=1 reject snapshot format-json
-
-reject display
-reject display ''
-reject display '*'
-reject display unknown
-reject display wrap colors
-UPDATE_SNAPSHOTS=1 reject display wrap
-
-reject jj
-reject jj ''
-reject jj '*'
-reject jj unknown
-reject jj drafts counts
-UPDATE_SNAPSHOTS=1 reject jj detail
 
 # Check which workspaces were scanned, independent of scan order and repetitions.
 check_workspaces() {
@@ -86,26 +71,6 @@ expect_failure() {
   fi
 }
 
-BREAK_JJ_DISCOVERY=1 expect_failure jj discovery 'jj discovery preference run failed with status 17'
-BREAK_WRAP=1 expect_failure display wrap 'expected narrow table-status-width run to succeed'
-
-check_workspaces jj discovery jj-discovery-workspace
-check_workspaces jj work-state jj-workspace
-check_workspaces jj unavailable jj-unavailable-workspace
-check_workspaces jj drafts jj-push-workspace
-check_workspaces jj description jj-no-desc-workspace
-check_workspaces jj broken-store jj-broken-workspace
-check_workspaces jj counts jj-count-fail-workspace
-check_workspaces jj detail jj-push-detail-workspace
-
-check_workspaces display paths path-display-workspace path-root-b
-check_workspaces display json-paths json-paths-workspace json-multi-b json-root-b
-check_workspaces display names table-width-workspace
-check_workspaces display unicode table-non-ascii-workspace
-check_workspaces display minimal minimal-cut-workspace
-check_workspaces display wrap table-status-width-workspace
-check_workspaces display colors color-workspace
-
 check_snapshot() {
   local name="$1"
   shift
@@ -126,22 +91,71 @@ expect_mismatch() {
   }
 }
 
-check_snapshot empty '--jobs 1'
-check_snapshot default '--jobs 1'
-check_snapshot minimal '--jobs 1 --output minimal'
-check_snapshot dirty '--jobs 1' '--jobs 1 --filter dirty'
-check_snapshot minimal-dirty '--jobs 1 --output minimal' '--jobs 1 --output minimal --filter dirty'
-check_snapshot exclude-single '--jobs 1 --exclude no-remote'
-check_snapshot exclude-multi '--jobs 1 --exclude no-remote --exclude clean'
-check_snapshot detail-fancy '--jobs 1 --output fancy-detail'
-check_snapshot format-json '--jobs 1 --output json'
-check_snapshot format-json-detail '--jobs 1 --output json --detail'
+check_jj() {
+  reject jj
+  reject jj ''
+  reject jj '*'
+  reject jj unknown
+  reject jj drafts counts
+  UPDATE_SNAPSHOTS=1 reject jj detail
+  BREAK_JJ_DISCOVERY=1 expect_failure jj discovery 'jj discovery preference run failed with status 17'
+  check_workspaces jj discovery jj-discovery-workspace
+  check_workspaces jj work-state jj-workspace
+  check_workspaces jj unavailable jj-unavailable-workspace
+  check_workspaces jj drafts jj-push-workspace
+  check_workspaces jj description jj-no-desc-workspace
+  check_workspaces jj broken-store jj-broken-workspace
+  check_workspaces jj counts jj-count-fail-workspace
+  check_workspaces jj detail jj-push-detail-workspace
+}
 
-BREAK_FILTER=1 expect_mismatch dirty
-BREAK_FILTER=1 expect_mismatch minimal-dirty
+check_display() {
+  reject display
+  reject display ''
+  reject display '*'
+  reject display unknown
+  reject display wrap colors
+  UPDATE_SNAPSHOTS=1 reject display wrap
+  BREAK_WRAP=1 expect_failure display wrap 'expected narrow table-status-width run to succeed'
+  check_workspaces display paths path-display-workspace path-root-b
+  check_workspaces display json-paths json-paths-workspace json-multi-b json-root-b
+  check_workspaces display names table-width-workspace
+  check_workspaces display unicode table-non-ascii-workspace
+  check_workspaces display minimal minimal-cut-workspace
+  check_workspaces display wrap table-status-width-workspace
+  check_workspaces display colors color-workspace
+}
 
-# Only the selected snapshot should observe a broken JSON fixture.
-printf 'mismatch\n' > "$work/tests/fixtures/format-json.stdout"
-check_snapshot detail '--jobs 1 --output detail'
-expect_mismatch format-json
+check_snapshots() {
+  reject snapshot
+  reject snapshot ''
+  reject snapshot '*'
+  reject snapshot '../fixtures/default'
+  reject snapshot multi-dir
+  reject snapshot format-json detail
+  UPDATE_SNAPSHOTS=1 reject snapshot format-json
+  check_snapshot empty '--jobs 1'
+  check_snapshot default '--jobs 1'
+  check_snapshot minimal '--jobs 1 --output minimal'
+  check_snapshot dirty '--jobs 1' '--jobs 1 --filter dirty'
+  check_snapshot minimal-dirty '--jobs 1 --output minimal' '--jobs 1 --output minimal --filter dirty'
+  check_snapshot exclude-single '--jobs 1 --exclude no-remote'
+  check_snapshot exclude-multi '--jobs 1 --exclude no-remote --exclude clean'
+}
+
+check_formats() {
+  check_snapshot detail-fancy '--jobs 1 --output fancy-detail'
+  check_snapshot format-json '--jobs 1 --output json'
+  check_snapshot format-json-detail '--jobs 1 --output json --detail'
+
+  BREAK_FILTER=1 expect_mismatch dirty
+  BREAK_FILTER=1 expect_mismatch minimal-dirty
+
+  # Only the selected snapshot should observe a broken JSON fixture.
+  printf 'mismatch\n' > "$work/tests/fixtures/format-json.stdout"
+  check_snapshot detail '--jobs 1 --output detail'
+  expect_mismatch format-json
+}
+
+run_groups parallel jj display snapshots formats
 echo 'Focused JJ, display and snapshot selection passed.'

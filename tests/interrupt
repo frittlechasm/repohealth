@@ -1,27 +1,43 @@
 #!/usr/bin/env bash
-# Exercise the real runner with each group blocked in its first Git command.
+# Exercise both runners with each group blocked in its first Git command.
 set -euo pipefail
 
-runner="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/run"
-work="$(mktemp -d "${TMPDIR:-/tmp}/repohealth-interrupt.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
-mkdir "$work/bin" "$work/tmp" "$work/started" "$work/stopped"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+root="$(mktemp -d "${TMPDIR:-/tmp}/repohealth-interrupt.XXXXXX")"
+pid=""
+cleanup() {
+  if [ -n "$pid" ]; then
+    kill -INT -- "-$pid" 2>/dev/null || true
+    wait "$pid" || true
+  fi
+  rm -rf "$root"
+}
+trap cleanup EXIT
+mkdir "$root/bin"
 
-cat >"$work/bin/git" <<'GIT'
+cat >"$root/bin/git" <<'GIT'
 #!/usr/bin/env bash
 # Fail retries immediately if a broken runner carries on after the interrupt.
 [ ! -e "$PROBE/cancelled" ] || exit 1
-# A Git process can outlive its group leader while finishing its own cleanup.
-trap 'sleep 0.3; touch "$PROBE/stopped/$$"; exit 143' TERM
-# Model a CLI interrupted before it can remove its own temporary state.
-mktemp -d "$TMPDIR/repohealth.XXXXXX" >/dev/null || exit 1
+# A Git process can outlive its group leader, including a nested tests/run.
+stop_git() {
+  sleep 0.3
+  [ -d "$scratch" ] || touch "$PROBE/early-cleanup"
+  touch "$PROBE/stopped/$$"
+  exit 143
+}
+trap stop_git TERM
+scratch="$(mktemp -d "$TMPDIR/repohealth.XXXXXX")" || exit 1
 touch "$PROBE/started/$$"
 while [ "$SECONDS" -lt 4 ]; do sleep 0.05; done
 exit 1
 GIT
 # Hold cleanup open so the second interrupt reliably lands during fixture removal.
-cat >"$work/bin/rm" <<'RM'
+cat >"$root/bin/rm" <<'RM'
 #!/usr/bin/env bash
+# Focused checks run nested copies of tests/run. Only pause the outer cleanup.
+target="${!#}"
+[ "${target%/*}" = "$PROBE/tmp" ] || exec /bin/rm "$@"
 for marker in "$PROBE"/started/*; do
   [ -e "$PROBE/stopped/${marker##*/}" ] || touch "$PROBE/early-cleanup"
 done
@@ -29,14 +45,7 @@ touch "$PROBE/cleaning"
 while [ ! -e "$PROBE/resume" ] && [ "$SECONDS" -lt 5 ]; do sleep 0.05; done
 exec /bin/rm "$@"
 RM
-chmod +x "$work/bin/git" "$work/bin/rm"
-
-# Job control lets the background runner receive a terminal-style SIGINT.
-set -m
-PROBE="$work" TMPDIR="$work/tmp" UPDATE_SNAPSHOTS=0 PATH="$work/bin:$PATH" \
-  "$runner" >"$work/out" 2>"$work/err" &
-pid=$!
-set +m
+chmod +x "$root/bin/git" "$root/bin/rm"
 
 wait_for_four() {
   local dir="$1" start=$SECONDS
@@ -49,27 +58,43 @@ wait_for_four() {
   return 1
 }
 
-wait_for_four "$work/started"
-touch "$work/cancelled"
-kill -INT -- "-$pid"
-start=$SECONDS
-while [ ! -e "$work/cleaning" ] && kill -0 "$pid" 2>/dev/null; do
-  [ "$((SECONDS - start))" -lt 5 ] || break
-  sleep 0.05
-done
-if [ -e "$work/cleaning" ]; then
+check_interrupt() {
+  local runner="$1" work="$root/$1" status start
+  mkdir -p "$work/tmp" "$work/started" "$work/stopped"
+
+  # Job control lets the background runner receive a terminal-style SIGINT.
+  set -m
+  PROBE="$work" TMPDIR="$work/tmp" UPDATE_SNAPSHOTS=0 PATH="$root/bin:$PATH" \
+    "$here/$runner" >"$work/out" 2>"$work/err" &
+  pid=$!
+  set +m
+
+  wait_for_four "$work/started"
+  touch "$work/cancelled"
   kill -INT -- "-$pid"
-  touch "$work/resume"
-fi
-status=0
-wait "$pid" || status=$?
-[ "$status" -eq 130 ] || { printf 'Expected exit 130, got %s\n' "$status" >&2; exit 1; }
-[ -e "$work/resume" ] || { echo 'Runner skipped cleanup' >&2; exit 1; }
-wait_for_four "$work/stopped"
-[ ! -e "$work/early-cleanup" ] || { echo 'Cleanup started while Git was still running' >&2; exit 1; }
-[ -z "$(ls -A "$work/tmp")" ] || { echo 'Temporary files left after interruption' >&2; exit 1; }
-if grep -Fq 'All snapshot tests passed.' "$work/out"; then
-  echo 'Interrupted run reported success' >&2
-  exit 1
-fi
+  start=$SECONDS
+  while [ ! -e "$work/cleaning" ] && kill -0 "$pid" 2>/dev/null; do
+    [ "$((SECONDS - start))" -lt 5 ] || break
+    sleep 0.05
+  done
+  if [ -e "$work/cleaning" ]; then
+    kill -INT -- "-$pid"
+    touch "$work/resume"
+  fi
+  status=0
+  wait "$pid" || status=$?
+  pid=""
+  [ "$status" -eq 130 ] || { printf 'Expected exit 130, got %s\n' "$status" >&2; exit 1; }
+  [ -e "$work/resume" ] || { echo 'Runner skipped cleanup' >&2; exit 1; }
+  wait_for_four "$work/stopped"
+  [ ! -e "$work/early-cleanup" ] || { echo 'Cleanup started while Git was still running' >&2; exit 1; }
+  [ -z "$(ls -A "$work/tmp")" ] || { echo 'Temporary files left after interruption' >&2; exit 1; }
+  if grep -Fq -e 'All snapshot tests passed.' -e 'Focused JJ, display and snapshot selection passed.' "$work/out"; then
+    echo 'Interrupted run reported success' >&2
+    exit 1
+  fi
+}
+
+check_interrupt run
+check_interrupt focused
 echo 'Parallel cancellation passed.'

@@ -2098,6 +2098,20 @@ check_filters_and_jj() {
   assert_excluded_linked_worktree_is_silent
 }
 
+check_jj() {
+  case "$1" in
+    discovery) assert_jj_discovery_prefers_jj ;;
+    work-state) assert_jj_work_state_uses_diff_only ;;
+    unavailable) assert_colocated_repo_without_jj_uses_git_work_state ;;
+    drafts) assert_jj_push_state_defers_draft_count ;;
+    description) assert_jj_push_state_reports_missing_description ;;
+    broken-store) assert_jj_push_state_reports_broken_store ;;
+    counts) assert_jj_push_state_reports_failed_count_queries ;;
+    detail) assert_jj_push_detail_preserves_draft_detail ;;
+    *) fail "unknown JJ check: $1 (use discovery, work-state, unavailable, drafts, description, broken-store, counts or detail)" ;;
+  esac
+}
+
 check_display() {
   case "$1" in
     paths) assert_path_display ;;
@@ -2229,19 +2243,21 @@ main() {
   # Let suite cleanup remove scratch files left by interrupted commands.
   export TMPDIR="$TMP_ROOT"
 
-  local usage="usage: ./tests/run [serial|self-update|install|snapshot NAME|display NAME]"
-  if [ "${1-}" = display ] || [ "${1-}" = snapshot ]; then
-    [ "$#" -eq 2 ] && [ -n "$2" ] || fail "$usage"
-    [ "$UPDATE_SNAPSHOTS" != 1 ] || fail "Use the full suite to update snapshots."
-    if [ "$1" = display ]; then
-      check_display "$2"
-      printf 'Display check passed (%s). Run ./tests/run before finishing.\n' "$2"
-    else
-      check_scans "$2"
-      printf 'Snapshot passed (%s). Run ./tests/run before finishing.\n' "$2"
-    fi
-    return
-  fi
+  local usage="usage: ./tests/run [serial|self-update|install|snapshot NAME|display NAME|jj NAME]"
+  case "${1-}" in
+    display|snapshot|jj)
+      [ "$#" -eq 2 ] && [ -n "$2" ] || fail "$usage"
+      [ "$UPDATE_SNAPSHOTS" != 1 ] || fail "Use the full suite to update snapshots."
+      local label
+      case "$1" in
+        display) label="Display check"; check_display "$2" ;;
+        snapshot) label="Snapshot"; check_scans "$2" ;;
+        jj) label="JJ check"; check_jj "$2" ;;
+      esac
+      printf '%s passed (%s). Run ./tests/run before finishing.\n' "$label" "$2"
+      return
+      ;;
+  esac
   [ "$#" -le 1 ] || fail "$usage"
   if [ "$#" -eq 0 ] || [ "$1" = serial ]; then
     run_full_suite "${1-parallel}"

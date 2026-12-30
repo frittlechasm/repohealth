@@ -14,9 +14,12 @@ cat > "$work/repohealth" <<'CLI'
 #!/usr/bin/env bash
 # The last argument is the temporary workspace path.
 options="${*:1:$#-1}"
-if [ "${TRACE_DISPLAY:-0}" = 1 ]; then
+if [ "${TRACE_WORKSPACES:-0}" = 1 ]; then
   workspace="${!#}"
   printf '%s\n' "${workspace##*/}" >> "$CALLS"
+  if [ "${BREAK_JJ_DISCOVERY:-0}" = 1 ] && [ "${workspace##*/}" = jj-discovery-workspace ]; then
+    exit 17
+  fi
   if [ "${BREAK_WRAP:-0}" = 1 ] && [ "$COLUMNS" = 50 ]; then
     exit 1
   fi
@@ -55,33 +58,53 @@ reject display unknown
 reject display wrap colors
 UPDATE_SNAPSHOTS=1 reject display wrap
 
+reject jj
+reject jj ''
+reject jj '*'
+reject jj unknown
+reject jj drafts counts
+UPDATE_SNAPSHOTS=1 reject jj detail
+
 # Check which workspaces were scanned, independent of scan order and repetitions.
-check_display() {
-  local name="$1"
-  shift
+check_workspaces() {
+  local group="$1" name="$2"
+  shift 2
   : > "$CALLS"
-  TRACE_DISPLAY=1 "$runner" display "$name"
+  TRACE_WORKSPACES=1 "$runner" "$group" "$name"
   printf '%s\n' "$@" | LC_ALL=C sort -u > "$work/expected"
   LC_ALL=C sort -u "$CALLS" > "$work/actual"
   diff -u "$work/expected" "$work/actual"
 }
 
-check_display paths path-display-workspace path-root-b
-check_display json-paths json-paths-workspace json-multi-b json-root-b
-check_display names table-width-workspace
-check_display unicode table-non-ascii-workspace
-check_display minimal minimal-cut-workspace
-check_display wrap table-status-width-workspace
-check_display colors color-workspace
-
-if TRACE_DISPLAY=1 BREAK_WRAP=1 "$runner" display wrap > "$work/out" 2>&1; then
-  echo 'A broken narrow table passed' >&2
-  exit 1
-fi
-grep -Fx 'FAIL: expected narrow table-status-width run to succeed' "$work/out" >/dev/null || {
-  cat "$work/out" >&2
-  exit 1
+expect_failure() {
+  local group="$1" name="$2" message="$3"
+  if TRACE_WORKSPACES=1 "$runner" "$group" "$name" > "$work/out" 2> "$work/err" ||
+     [ -s "$work/out" ] || ! grep -Fxq "FAIL: $message" "$work/err"; then
+    printf 'Expected %s %s to fail with: %s\n' "$group" "$name" "$message" >&2
+    cat "$work/out" "$work/err" >&2
+    exit 1
+  fi
 }
+
+BREAK_JJ_DISCOVERY=1 expect_failure jj discovery 'jj discovery preference run failed with status 17'
+BREAK_WRAP=1 expect_failure display wrap 'expected narrow table-status-width run to succeed'
+
+check_workspaces jj discovery jj-discovery-workspace
+check_workspaces jj work-state jj-workspace
+check_workspaces jj unavailable jj-unavailable-workspace
+check_workspaces jj drafts jj-push-workspace
+check_workspaces jj description jj-no-desc-workspace
+check_workspaces jj broken-store jj-broken-workspace
+check_workspaces jj counts jj-count-fail-workspace
+check_workspaces jj detail jj-push-detail-workspace
+
+check_workspaces display paths path-display-workspace path-root-b
+check_workspaces display json-paths json-paths-workspace json-multi-b json-root-b
+check_workspaces display names table-width-workspace
+check_workspaces display unicode table-non-ascii-workspace
+check_workspaces display minimal minimal-cut-workspace
+check_workspaces display wrap table-status-width-workspace
+check_workspaces display colors color-workspace
 
 check_snapshot() {
   local name="$1"
@@ -121,4 +144,4 @@ BREAK_FILTER=1 expect_mismatch minimal-dirty
 printf 'mismatch\n' > "$work/tests/fixtures/format-json.stdout"
 check_snapshot detail '--jobs 1 --output detail'
 expect_mismatch format-json
-echo 'Focused display and snapshot selection passed.'
+echo 'Focused JJ, display and snapshot selection passed.'

@@ -17,8 +17,9 @@
 - `LC_ALL=C`, and color suppression when relevant. Review snapshot diffs.
 - While debugging, use `./tests/run self-update` for updates or `./tests/run install` for the POSIX installer.
 - Run one display check with `./tests/run display NAME`. Choose `paths`, `json-paths`, `names`, `unicode`, `minimal`, `wrap` or `colors`.
+- Run a JJ check with `./tests/run jj NAME`. Choose `discovery`, `work-state`, `unavailable`, `drafts`, `description`, `broken-store`, `counts` or `detail`.
 - Run one scan snapshot with `./tests/run snapshot format-json`. See `check_scans` for names. Use the full suite to update snapshots.
-- Run `./tests/focused` after changing display or snapshot selection.
+- Run `./tests/focused` after changing JJ, display or snapshot selection.
 - Run `./tests/run` after changes. It runs four groups in parallel and must pass before finishing.
 - Use `./tests/run serial` to debug one group at a time. `UPDATE_SNAPSHOTS=1 ./tests/run` always runs serially.
 - Run `./tests/interrupt` after changing parallel cancellation or cleanup. It sends Ctrl-C during the run and again during cleanup.
